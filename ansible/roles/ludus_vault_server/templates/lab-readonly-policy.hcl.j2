@@ -1,0 +1,7 @@
+path "{{ vault_sample_mount_path }}/data/*" {
+  capabilities = ["read", "list"]
+}
+
+path "{{ vault_sample_mount_path }}/metadata/*" {
+  capabilities = ["read", "list"]
+}

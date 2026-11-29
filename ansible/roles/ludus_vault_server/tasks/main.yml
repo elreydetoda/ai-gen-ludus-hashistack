@@ -1,0 +1,473 @@
+- name: Ensure Vault artifact directory exists
+  ansible.builtin.file:
+    path: "{{ vault_init_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Render sample policy file
+  ansible.builtin.template:
+    src: lab-readonly-policy.hcl.j2
+    dest: "{{ vault_sample_policy_file }}"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0640"
+  when:
+    - inventory_hostname in groups["vault_bootstrap"]
+    - vault_seed_sample_data | bool
+
+- name: Render Vault server configuration
+  ansible.builtin.template:
+    src: vault.hcl.j2
+    dest: "{{ vault_config_dir }}/vault.hcl"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0640"
+
+- name: Restart Vault server with the rendered configuration
+  block:
+    - name: Restart and enable the Vault server service
+      ansible.builtin.systemd:
+        name: vault
+        enabled: true
+        state: restarted
+  rescue:
+    - name: Capture Vault service status after failed restart
+      ansible.builtin.command: systemctl status vault --no-pager --full
+      register: vault_restart_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Vault journal entries after failed restart
+      ansible.builtin.command: journalctl -u vault --no-pager -n 150
+      register: vault_restart_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Vault restart diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Vault service failed to restart after rendering the server configuration.
+
+          systemctl status vault --no-pager --full
+          {{ vault_restart_systemctl_status.stdout | default('') }}
+          {{ vault_restart_systemctl_status.stderr | default('') }}
+
+          journalctl -u vault --no-pager -n 150
+          {{ vault_restart_journalctl_status.stdout | default('') }}
+          {{ vault_restart_journalctl_status.stderr | default('') }}
+
+- name: Wait for the Vault HTTPS listener to bind locally
+  block:
+    - name: Wait for the Vault API port to listen locally
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ vault_api_port }}"
+        delay: 1
+        timeout: 10
+      register: vault_listener_status
+      retries: "{{ vault_status_retries }}"
+      delay: "{{ vault_status_delay }}"
+      until: vault_listener_status is succeeded
+  rescue:
+    - name: Capture Vault service status after failed listener probe
+      ansible.builtin.command: systemctl status vault --no-pager --full
+      register: vault_listener_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Vault journal entries after failed listener probe
+      ansible.builtin.command: journalctl -u vault --no-pager -n 150
+      register: vault_listener_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Vault startup diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Vault listener did not bind on 127.0.0.1:{{ vault_api_port }}.
+
+          systemctl status vault --no-pager --full
+          {{ vault_listener_systemctl_status.stdout | default('') }}
+          {{ vault_listener_systemctl_status.stderr | default('') }}
+
+          journalctl -u vault --no-pager -n 150
+          {{ vault_listener_journalctl_status.stdout | default('') }}
+          {{ vault_listener_journalctl_status.stderr | default('') }}
+
+- name: Read current Vault status from the bootstrap node
+  ansible.builtin.command: vault status -format=json
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+  register: vault_bootstrap_status
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Record bootstrap initialization state
+  ansible.builtin.set_fact:
+    vault_bootstrap_initialized: "{{ (vault_bootstrap_status.stdout | from_json).initialized | default(false) }}"
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Check for a persisted Vault initialization artifact
+  ansible.builtin.stat:
+    path: "{{ vault_init_file }}"
+  register: vault_init_file_stat
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Fail if Vault is initialized but bootstrap artifacts are missing
+  ansible.builtin.fail:
+    msg: |
+      Vault reports initialized=true on the bootstrap node, but {{ vault_init_file }} is missing.
+      This lab stores the initialization artifact and root token only on the bootstrap node.
+      Rebuild the lab or restore the bootstrap artifact before continuing.
+  when:
+    - inventory_hostname in groups["vault_bootstrap"]
+    - vault_bootstrap_initialized | bool
+    - not (vault_init_file_stat.stat.exists | default(false))
+
+- name: Initialize Vault cluster on the bootstrap node
+  ansible.builtin.command: vault operator init -format=json -key-shares={{ vault_key_shares }} -key-threshold={{ vault_key_threshold }}
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+  register: vault_init_command
+  changed_when: true
+  no_log: true
+  when:
+    - inventory_hostname in groups["vault_bootstrap"]
+    - not (vault_init_file_stat.stat.exists | default(false))
+    - not (vault_bootstrap_initialized | bool)
+
+- name: Persist Vault initialization artifact
+  ansible.builtin.copy:
+    content: "{{ vault_init_command.stdout }}\n"
+    dest: "{{ vault_init_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when:
+    - inventory_hostname in groups["vault_bootstrap"]
+    - not (vault_init_file_stat.stat.exists | default(false))
+    - not (vault_bootstrap_initialized | bool)
+
+- name: Read persisted Vault initialization artifact
+  ansible.builtin.slurp:
+    src: "{{ vault_init_file }}"
+  register: vault_init_file_slurp
+  no_log: true
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Publish Vault initialization data as a controller fact
+  ansible.builtin.set_fact:
+    vault_init_payload: "{{ vault_init_file_slurp.content | b64decode | from_json }}"
+  delegate_to: localhost
+  delegate_facts: true
+  no_log: true
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Persist Vault root token on the bootstrap node
+  ansible.builtin.copy:
+    content: "{{ hostvars['localhost'].vault_init_payload.root_token }}\n"
+    dest: "{{ vault_root_token_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Unseal bootstrap Vault node when required
+  block:
+    - name: Run the bootstrap Vault unseal flow
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if vault status -format=json | jq -e '.sealed == false' >/dev/null 2>&1; then
+          exit 0
+        fi
+        mapfile -t vault_unseal_keys < <(jq -r '.unseal_keys_b64[]' "{{ vault_init_file }}" | head -n {{ vault_key_threshold }})
+        for key in "${vault_unseal_keys[@]}"; do
+          vault operator unseal -format=json "$key" | jq '{sealed, progress, t, n, nonce}'
+        done
+        vault status -format=json | jq -e '.initialized == true and .sealed == false'
+      args:
+        executable: /bin/bash
+      environment:
+        VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+        VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+      register: vault_unseal_result
+      retries: "{{ vault_status_retries }}"
+      delay: "{{ vault_status_delay }}"
+      until: vault_unseal_result.rc == 0
+      changed_when: false
+  rescue:
+    - name: Capture Vault status after failed unseal
+      ansible.builtin.command: vault status -format=json
+      environment:
+        VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+        VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+      register: vault_unseal_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture Vault init artifact summary after failed unseal
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ ! -f "{{ vault_init_file }}" ]; then
+          exit 0
+        fi
+        jq '{key_count: (.unseal_keys_b64 | length), root_token_present: (.root_token | length > 0)}' "{{ vault_init_file }}"
+      args:
+        executable: /bin/bash
+      register: vault_unseal_init_summary
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname in groups["vault_bootstrap"]
+
+    - name: Capture Vault service status after failed unseal
+      ansible.builtin.command: systemctl status vault --no-pager --full
+      register: vault_unseal_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Vault journal entries after failed unseal
+      ansible.builtin.command: journalctl -u vault --no-pager -n 150
+      register: vault_unseal_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Vault unseal diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Vault unseal did not complete successfully on {{ inventory_hostname }}.
+
+          vault status -format=json
+          {{ vault_unseal_status.stdout | default('') }}
+          {{ vault_unseal_status.stderr | default('') }}
+
+          init artifact summary
+          {{ vault_unseal_init_summary.stdout | default('') }}
+          {{ vault_unseal_init_summary.stderr | default('') }}
+
+          systemctl status vault --no-pager --full
+          {{ vault_unseal_systemctl_status.stdout | default('') }}
+          {{ vault_unseal_systemctl_status.stderr | default('') }}
+
+          journalctl -u vault --no-pager -n 150
+          {{ vault_unseal_journalctl_status.stdout | default('') }}
+          {{ vault_unseal_journalctl_status.stderr | default('') }}
+  when: inventory_hostname in groups["vault_bootstrap"]
+
+- name: Unseal non-bootstrap Vault node when required
+  block:
+    - name: Stage peer unseal keys on the non-bootstrap node
+      ansible.builtin.copy:
+        content: |
+          {"unseal_keys_b64": {{ hostvars['localhost'].vault_init_payload.unseal_keys_b64 | to_json }}}
+        dest: "{{ vault_peer_unseal_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Run the non-bootstrap Vault unseal flow
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if vault status -format=json | jq -e '.sealed == false' >/dev/null 2>&1; then
+          exit 0
+        fi
+        mapfile -t vault_unseal_keys < <(jq -r '.unseal_keys_b64[]' "{{ vault_peer_unseal_file }}" | head -n {{ vault_key_threshold }})
+        for key in "${vault_unseal_keys[@]}"; do
+          vault operator unseal -format=json "$key" | jq '{sealed, progress, t, n, nonce}'
+        done
+        vault status -format=json | jq -e '.initialized == true and .sealed == false'
+      args:
+        executable: /bin/bash
+      environment:
+        VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+        VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+      register: vault_peer_unseal_result
+      retries: "{{ vault_status_retries }}"
+      delay: "{{ vault_status_delay }}"
+      until: vault_peer_unseal_result.rc == 0
+      changed_when: false
+  always:
+    - name: Remove staged peer unseal keys
+      ansible.builtin.file:
+        path: "{{ vault_peer_unseal_file }}"
+        state: absent
+  when: inventory_hostname not in groups["vault_bootstrap"]
+
+- name: Validate final local Vault node status
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault status -format=json | jq -e '.initialized == true and .sealed == false and .storage_type == "raft" and .ha_enabled == true' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+  register: vault_local_status_validation
+  retries: "{{ vault_status_retries }}"
+  delay: "{{ vault_status_delay }}"
+  until: vault_local_status_validation.rc == 0
+  changed_when: false
+
+- name: Wait for the Raft peer configuration to reach three voters
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault read -format=json sys/storage/raft/configuration | jq -e '.data.config.servers | length == {{ vault_expected_peer_count }} and ([.[].voter] | all)' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: vault_raft_validation
+  retries: "{{ vault_status_retries }}"
+  delay: "{{ vault_status_delay }}"
+  until: vault_raft_validation.rc == 0
+  changed_when: false
+  when: inventory_hostname == (groups["vault_servers"] | sort | last)
+
+- name: Enable Vault file audit device
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if vault audit list -format=json | jq -e 'has("file/")' >/dev/null 2>&1; then
+      exit 0
+    fi
+    vault audit enable -path=file file file_path={{ vault_audit_log_path }} mode=0600
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: vault_audit_enable
+  changed_when: vault_audit_enable.rc == 0
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_enable_file_audit | bool
+
+- name: Enable the sample KV v2 secrets engine
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if vault secrets list -format=json | jq -e 'has("{{ vault_sample_mount_path }}/")' >/dev/null 2>&1; then
+      exit 0
+    fi
+    vault secrets enable -path={{ vault_sample_mount_path }} kv-v2
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: vault_sample_mount_enable
+  changed_when: vault_sample_mount_enable.rc == 0
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool
+
+- name: Write the sample read-only policy
+  ansible.builtin.command: vault policy write {{ vault_sample_policy_name }} {{ vault_sample_policy_file }}
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  changed_when: true
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool
+
+- name: Check for a persisted sample read-only token
+  ansible.builtin.stat:
+    path: "{{ vault_readonly_token_file }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: vault_readonly_token_stat
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool
+
+- name: Create the sample read-only token
+  ansible.builtin.command:
+    argv:
+      - vault
+      - token
+      - create
+      - -format=json
+      - -policy={{ vault_sample_policy_name }}
+      - -period=24h
+      - -orphan
+      - -display-name=lab-readonly
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: vault_readonly_token_create
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool
+    - not (vault_readonly_token_stat.stat.exists | default(false))
+
+- name: Persist the sample read-only token
+  ansible.builtin.copy:
+    content: "{{ (vault_readonly_token_create.stdout | from_json).auth.client_token }}\n"
+    dest: "{{ vault_readonly_token_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool
+    - not (vault_readonly_token_stat.stat.exists | default(false))
+    - vault_readonly_token_create.rc == 0
+
+- name: Seed sample data into Vault
+  ansible.builtin.command:
+    argv:
+      - vault
+      - kv
+      - put
+      - "{{ vault_sample_mount_path }}/{{ vault_sample_secret_path }}"
+      - "owner={{ vault_sample_secret_owner }}"
+      - "application={{ vault_sample_secret_application }}"
+      - "username={{ vault_sample_secret_username }}"
+      - "password={{ vault_sample_secret_password }}"
+      - "rotation_hint={{ vault_sample_secret_rotation_hint }}"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  changed_when: true
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool
+
+- name: Validate seeded sample data
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault kv get -format=json {{ vault_sample_mount_path }}/{{ vault_sample_secret_path }} | jq -e '.data.data.application == "{{ vault_sample_secret_application }}" and .data.data.owner == "{{ vault_sample_secret_owner }}"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: vault_sample_validation
+  retries: "{{ vault_status_retries }}"
+  delay: "{{ vault_status_delay }}"
+  until: vault_sample_validation.rc == 0
+  changed_when: false
+  when:
+    - inventory_hostname == (groups["vault_servers"] | sort | last)
+    - vault_seed_sample_data | bool

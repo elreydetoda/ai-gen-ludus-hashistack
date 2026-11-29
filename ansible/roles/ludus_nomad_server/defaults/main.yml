@@ -1,0 +1,45 @@
+nomad_datacenter: dc1
+nomad_region: global
+nomad_version: "2.0.4-1"
+nomad_user: nomad
+nomad_group: nomad
+nomad_data_dir: /opt/nomad
+nomad_config_dir: /etc/nomad.d
+nomad_tls_dir: /etc/nomad.d/tls
+nomad_cli_env_path: /etc/profile.d/nomad.sh
+nomad_local_artifacts_dir: /tmp/ludus-nomad-pki
+nomad_gossip_key_file: "{{ nomad_local_artifacts_dir }}/gossip.key"
+nomad_server_cert_name: server.global.nomad
+nomad_client_cert_name: client.global.nomad
+nomad_cli_cert_name: cli.global.nomad
+nomad_bootstrap_wait_retries: 20
+nomad_bootstrap_wait_delay: 15
+nomad_enable_consul_integration: true
+nomad_enable_vault_integration: false
+nomad_verify_https_client: false
+nomad_bootstrap_token_path: "{{ nomad_config_dir }}/bootstrap.token"
+nomad_acl_artifacts_dir: /root/.nomad-lab
+nomad_observer_policy_name: lab-observer
+nomad_observer_policy_path: "{{ nomad_acl_artifacts_dir }}/{{ nomad_observer_policy_name }}.hcl"
+nomad_observer_token_path: "{{ nomad_config_dir }}/observer.token"
+nomad_consul_ca_file: /etc/consul.d/tls/consul-ca.pem
+nomad_consul_cert_file: /etc/consul.d/tls/consul-cli.pem
+nomad_consul_key_file: /etc/consul.d/tls/consul-cli-key.pem
+nomad_consul_workload_auth_method: nomad-workloads
+nomad_consul_workload_audience: consul.io
+nomad_vault_address: ""
+nomad_vault_ca_file: "{{ nomad_tls_dir }}/vault-ca.pem"
+nomad_vault_jwt_auth_backend_path: jwt-nomad
+nomad_vault_role: nomad-workloads
+nomad_vault_default_audience: vault.io
+nomad_deploy_demo_job: true
+nomad_deploy_workload_identity_demo: true
+nomad_workload_identity_dir: "{{ nomad_config_dir }}/workload-identity"
+nomad_demo_job_name: hello-world
+nomad_demo_message: hello from nomad
+nomad_demo_port: 8000
+nomad_demo_fake_secrets:
+  DEMO_AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
+  DEMO_AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+  DEMO_DATABASE_PASSWORD: NomadTraining-DB-Only-2026!
+  DEMO_INTERNAL_API_TOKEN: nomad_demo_token_7f9d2b4e_training_only

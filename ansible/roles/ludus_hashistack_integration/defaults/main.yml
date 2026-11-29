@@ -1,0 +1,115 @@
+hashistack_seed_sample_data: true
+hashistack_deploy_sample_workloads: true
+nomad_deploy_demo_job: true
+nomad_demo_job_name: hashistack-demo
+nomad_demo_message: hello from vault via nomad
+nomad_demo_port: 8080
+nomad_demo_image: busybox:1.36
+nomad_datacenter: dc1
+nomad_region: global
+nomad_user: nomad
+nomad_group: nomad
+nomad_data_dir: /opt/nomad
+nomad_config_dir: /etc/nomad.d
+nomad_tls_dir: /etc/nomad.d/tls
+nomad_server_cert_name: server.global.nomad
+nomad_client_cert_name: client.global.nomad
+nomad_enable_consul_integration: true
+nomad_verify_https_client: false
+nomad_client_verify_https_client: true
+nomad_client_node_class: workload
+consul_datacenter: dc1
+consul_domain: consul
+consul_tls_dir: /etc/consul.d/tls
+consul_token_dir: /etc/consul.d/tokens
+consul_bootstrap_token_path: "{{ consul_token_dir }}/bootstrap-management.token"
+consul_tls_server_name: "server.{{ consul_datacenter }}.{{ consul_domain }}"
+nomad_consul_ca_file: /etc/consul.d/tls/consul-ca.pem
+nomad_consul_cert_file: /etc/consul.d/tls/consul-cli.pem
+nomad_consul_key_file: /etc/consul.d/tls/consul-cli-key.pem
+nomad_consul_workload_auth_method: nomad-workloads
+nomad_consul_workload_audience: consul.io
+nomad_consul_task_policy_name: nomad-task-readonly
+nomad_consul_task_role_name: nomad-tasks-default
+hashistack_consul_work_dir: /root/.consul-lab/nomad-workload-identity
+hashistack_consul_auth_config_path: "{{ hashistack_consul_work_dir }}/auth-method.json"
+hashistack_consul_task_policy_path: "{{ hashistack_consul_work_dir }}/task-policy.hcl"
+hashistack_workload_identity_consul_dir: "{{ nomad_config_dir }}/workload-identity-consul"
+hashistack_workload_identity_consul_services:
+  - job_name: workload-identity-service
+    task_name: service
+    service_name: workload-identity-service
+    identity_name: service-token
+    identity_filepath: secrets/service-token.jwt
+    target_client_suffix: nomad-cli1
+    node_pool: default
+  - job_name: workload-identity-consumer
+    task_name: consumer
+    service_name: workload-identity-consumer
+    identity_name: example-variable-access
+    identity_filepath: secrets/example-variable-access.jwt
+    target_client_suffix: nomad-cli2
+    node_pool: default
+  - job_name: workload-identity-consumer-all
+    task_name: consumer
+    service_name: workload-identity-consumer-all
+    identity_name: example-all-variable-access
+    identity_filepath: secrets/example-all-variable-access.jwt
+    target_client_suffix: nomad-cli2
+    node_pool: all
+nomad_vault_jwt_auth_backend_path: jwt-nomad
+nomad_vault_role: nomad-workloads
+nomad_vault_default_audience: vault.io
+nomad_vault_token_period: 30m
+nomad_vault_address: ""
+nomad_vault_ca_file: /etc/nomad.d/tls/vault-ca.pem
+vault_api_port: 8200
+vault_tls_dir: /etc/vault.d/tls
+vault_audit_log_path: /var/log/vault/audit.log
+vault_sample_mount_path: lab-secrets
+hashistack_nomad_controller_ca_path: /tmp/ludus-nomad-pki/nomad-ca.pem
+hashistack_vault_controller_ca_path: /tmp/ludus-vault-pki/vault-ca.pem
+hashistack_vault_work_dir: /root/.vault-lab/nomad-integration
+hashistack_vault_auth_config_path: "{{ hashistack_vault_work_dir }}/vault-auth-method-jwt-nomad.json"
+hashistack_vault_role_config_path: "{{ hashistack_vault_work_dir }}/vault-role-nomad-workloads.json"
+hashistack_vault_policy_path: "{{ hashistack_vault_work_dir }}/vault-policy-nomad-workloads.hcl"
+hashistack_demo_secret_path: "default/{{ nomad_demo_job_name }}/config"
+hashistack_shared_secret_path: default/shared/config
+hashistack_shared_secret_message: shared platform banner from vault
+hashistack_sample_workloads:
+  - job_name: hashistack-api
+    group_name: api
+    task_name: api-web
+    service_name: hashistack-api
+    vault_policy_name: hashistack-api
+    vault_role_name: hashistack-api-web
+    service_port: 18080
+    job_secret_path: default/jobs/hashistack-api/config
+    job_secret_message: api job configuration from vault
+    task_secret_path: default/jobs/hashistack-api/tasks/api-web/config
+    task_secret_message: api-web scoped secret from vault
+    target_client_suffix: nomad-cli1
+  - job_name: hashistack-payments
+    group_name: payments
+    task_name: payments-web
+    service_name: hashistack-payments
+    vault_policy_name: hashistack-payments
+    vault_role_name: hashistack-payments-web
+    service_port: 18081
+    job_secret_path: default/jobs/hashistack-payments/config
+    job_secret_message: payments job configuration from vault
+    task_secret_path: default/jobs/hashistack-payments/tasks/payments-web/config
+    task_secret_message: payments-web scoped secret from vault
+    target_client_suffix: nomad-cli2
+  - job_name: hashistack-ops
+    group_name: ops
+    task_name: ops-web
+    service_name: hashistack-ops
+    vault_policy_name: hashistack-ops
+    vault_role_name: hashistack-ops-web
+    service_port: 18082
+    job_secret_path: default/jobs/hashistack-ops/config
+    job_secret_message: ops job configuration from vault
+    task_secret_path: default/jobs/hashistack-ops/tasks/ops-web/config
+    task_secret_message: ops-web scoped secret from vault
+    target_client_suffix: nomad-cli2

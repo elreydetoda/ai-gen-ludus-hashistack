@@ -1,0 +1,28 @@
+nomad_datacenter: dc1
+nomad_region: global
+nomad_version: "2.0.4-1"
+nomad_user: nomad
+nomad_group: nomad
+nomad_data_dir: /opt/nomad
+nomad_config_dir: /etc/nomad.d
+nomad_tls_dir: /etc/nomad.d/tls
+nomad_cli_env_path: /etc/profile.d/nomad.sh
+nomad_local_artifacts_dir: /tmp/ludus-nomad-pki
+nomad_gossip_key_file: "{{ nomad_local_artifacts_dir }}/gossip.key"
+nomad_server_cert_name: server.global.nomad
+nomad_client_cert_name: client.global.nomad
+nomad_cli_cert_name: cli.global.nomad
+nomad_enable_consul_integration: true
+nomad_enable_vault_integration: false
+nomad_client_verify_https_client: true
+nomad_client_node_class: workload
+nomad_consul_ca_file: /etc/consul.d/tls/consul-ca.pem
+nomad_consul_cert_file: /etc/consul.d/tls/consul-cli.pem
+nomad_consul_key_file: /etc/consul.d/tls/consul-cli-key.pem
+nomad_consul_workload_auth_method: nomad-workloads
+nomad_consul_workload_audience: consul.io
+nomad_vault_address: ""
+nomad_vault_ca_file: "{{ nomad_tls_dir }}/vault-ca.pem"
+nomad_vault_jwt_auth_backend_path: jwt-nomad
+nomad_vault_role: nomad-workloads
+nomad_vault_default_audience: vault.io

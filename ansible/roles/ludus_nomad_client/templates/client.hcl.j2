@@ -1,0 +1,82 @@
+datacenter = "{{ nomad_datacenter }}"
+region     = "{{ nomad_region }}"
+name       = "{{ inventory_hostname }}"
+data_dir   = "{{ nomad_data_dir }}"
+bind_addr  = "0.0.0.0"
+
+advertise {
+  http = "{{ ansible_host | default(ansible_default_ipv4.address) }}:4646"
+  rpc  = "{{ ansible_host | default(ansible_default_ipv4.address) }}:4647"
+  serf = "{{ ansible_host | default(ansible_default_ipv4.address) }}:4648"
+}
+
+client {
+  enabled    = true
+  servers    = [{% for host in groups["nomad_servers"] %}"{{ hostvars[host].ansible_host | default(hostvars[host].ansible_default_ipv4.address) }}:4647"{% if not loop.last %}, {% endif %}{% endfor %}]
+  node_class = "{{ nomad_client_node_class }}"
+
+  options = {
+    "driver.raw_exec.enable" = "0"
+  }
+}
+
+plugin "docker" {
+  config {
+    allow_privileged = false
+    gc {
+      image       = true
+      image_delay = "3m"
+      container   = true
+      dangling_containers {
+        enabled = true
+      }
+    }
+  }
+}
+
+{% if nomad_enable_consul_integration | bool %}
+consul {
+  address          = "127.0.0.1:8501"
+  ssl              = true
+  ca_file          = "{{ nomad_consul_ca_file }}"
+  cert_file        = "{{ nomad_consul_cert_file }}"
+  key_file         = "{{ nomad_consul_key_file }}"
+  token            = "{{ hostvars['localhost'].consul_nomad_agent_token }}"
+  service_auth_method = "{{ nomad_consul_workload_auth_method }}"
+  task_auth_method    = "{{ nomad_consul_workload_auth_method }}"
+  auto_advertise   = true
+  client_auto_join = true
+  server_auto_join = true
+}
+{% endif %}
+
+{% if nomad_enable_vault_integration | bool %}
+vault {
+  enabled               = true
+  address               = "{{ nomad_vault_address }}"
+  jwt_auth_backend_path = "{{ nomad_vault_jwt_auth_backend_path }}"
+  create_from_role      = "{{ nomad_vault_role }}"
+  ca_file               = "{{ nomad_vault_ca_file }}"
+
+}
+{% endif %}
+
+acl {
+  enabled = true
+}
+
+tls {
+  http                   = true
+  rpc                    = true
+  verify_server_hostname = true
+  verify_https_client    = {{ 'true' if nomad_client_verify_https_client | bool else 'false' }}
+  ca_file                = "{{ nomad_tls_dir }}/nomad-ca.pem"
+  cert_file              = "{{ nomad_tls_dir }}/nomad-agent.pem"
+  key_file               = "{{ nomad_tls_dir }}/nomad-agent-key.pem"
+}
+
+telemetry {
+  publish_allocation_metrics = true
+  publish_node_metrics       = true
+  prometheus_metrics         = true
+}

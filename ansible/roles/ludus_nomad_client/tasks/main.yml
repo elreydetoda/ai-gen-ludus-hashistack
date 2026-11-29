@@ -1,0 +1,113 @@
+- name: Assert that the Consul token for Nomad is available
+  ansible.builtin.assert:
+    that:
+      - not (nomad_enable_consul_integration | bool) or (hostvars['localhost'].consul_nomad_agent_token is defined)
+    fail_msg: Consul integration is enabled for Nomad, but the Consul bootstrap role did not publish consul_nomad_agent_token on localhost.
+
+- name: Install shared client certificate
+  ansible.builtin.copy:
+    src: "{{ nomad_local_artifacts_dir }}/nomad-client.pem"
+    dest: "{{ nomad_tls_dir }}/nomad-agent.pem"
+    owner: "{{ nomad_user }}"
+    group: "{{ nomad_group }}"
+    mode: "0644"
+
+- name: Install shared client key
+  ansible.builtin.copy:
+    src: "{{ nomad_local_artifacts_dir }}/nomad-client-key.pem"
+    dest: "{{ nomad_tls_dir }}/nomad-agent-key.pem"
+    owner: "{{ nomad_user }}"
+    group: "{{ nomad_group }}"
+    mode: "0640"
+
+- name: Render Nomad client configuration
+  ansible.builtin.template:
+    src: client.hcl.j2
+    dest: "{{ nomad_config_dir }}/nomad.hcl"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+
+- name: Install Nomad CLI environment profile for the local client API
+  ansible.builtin.copy:
+    dest: "{{ nomad_cli_env_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      export NOMAD_ADDR=https://127.0.0.1:4646
+      export NOMAD_CACERT={{ nomad_tls_dir }}/nomad-ca.pem
+      export NOMAD_CLIENT_CERT={{ nomad_tls_dir }}/nomad-cli.pem
+      export NOMAD_CLIENT_KEY={{ nomad_tls_dir }}/nomad-cli-key.pem
+      export NOMAD_TLS_SERVER_NAME={{ nomad_client_cert_name }}
+
+- name: Restart Nomad client with the rendered configuration
+  block:
+    - name: Restart and enable the Nomad client service
+      ansible.builtin.systemd:
+        name: nomad
+        enabled: true
+        state: restarted
+  rescue:
+    - name: Capture Nomad client service status after failed restart
+      ansible.builtin.command: systemctl status nomad --no-pager --full
+      register: nomad_client_restart_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Nomad client journal entries after failed restart
+      ansible.builtin.command: journalctl -u nomad --no-pager -n 100
+      register: nomad_client_restart_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Nomad client restart diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Nomad client service failed to restart after rendering the client configuration.
+
+          systemctl status nomad --no-pager --full
+          {{ nomad_client_restart_systemctl_status.stdout | default('') }}
+          {{ nomad_client_restart_systemctl_status.stderr | default('') }}
+
+          journalctl -u nomad --no-pager -n 100
+          {{ nomad_client_restart_journalctl_status.stdout | default('') }}
+          {{ nomad_client_restart_journalctl_status.stderr | default('') }}
+
+- name: Wait for the Nomad client API to answer locally
+  block:
+    - name: Wait for the Nomad client listener to bind locally
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 4646
+        delay: 1
+        timeout: 10
+      register: nomad_client_api_status
+      retries: 20
+      delay: 10
+      until: nomad_client_api_status is succeeded
+  rescue:
+    - name: Capture Nomad client service status after failed API probe
+      ansible.builtin.command: systemctl status nomad --no-pager --full
+      register: nomad_client_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Nomad client journal entries after failed API probe
+      ansible.builtin.command: journalctl -u nomad --no-pager -n 100
+      register: nomad_client_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Nomad client startup diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Nomad client listener did not bind on 127.0.0.1:4646
+
+          systemctl status nomad --no-pager --full
+          {{ nomad_client_systemctl_status.stdout | default('') }}
+          {{ nomad_client_systemctl_status.stderr | default('') }}
+
+          journalctl -u nomad --no-pager -n 100
+          {{ nomad_client_journalctl_status.stdout | default('') }}
+          {{ nomad_client_journalctl_status.stderr | default('') }}

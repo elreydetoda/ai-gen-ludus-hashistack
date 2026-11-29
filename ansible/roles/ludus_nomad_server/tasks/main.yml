@@ -1,0 +1,782 @@
+- name: Assert that the Consul token for Nomad is available
+  ansible.builtin.assert:
+    that:
+      - not (nomad_enable_consul_integration | bool) or (hostvars['localhost'].consul_nomad_agent_token is defined)
+    fail_msg: Consul integration is enabled for Nomad, but the Consul bootstrap role did not publish consul_nomad_agent_token on localhost.
+
+- name: Install shared server certificate
+  ansible.builtin.copy:
+    src: "{{ nomad_local_artifacts_dir }}/nomad-server.pem"
+    dest: "{{ nomad_tls_dir }}/nomad-agent.pem"
+    owner: "{{ nomad_user }}"
+    group: "{{ nomad_group }}"
+    mode: "0644"
+
+- name: Install shared server key
+  ansible.builtin.copy:
+    src: "{{ nomad_local_artifacts_dir }}/nomad-server-key.pem"
+    dest: "{{ nomad_tls_dir }}/nomad-agent-key.pem"
+    owner: "{{ nomad_user }}"
+    group: "{{ nomad_group }}"
+    mode: "0640"
+
+- name: Remove legacy observer policy files from the Nomad config directory
+  ansible.builtin.file:
+    path: "{{ nomad_config_dir }}/{{ nomad_observer_policy_name }}.hcl"
+    state: absent
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Render Nomad server configuration
+  ansible.builtin.template:
+    src: server.hcl.j2
+    dest: "{{ nomad_config_dir }}/nomad.hcl"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+
+- name: Restart Nomad server with the rendered configuration
+  block:
+    - name: Restart and enable the Nomad service
+      ansible.builtin.systemd:
+        name: nomad
+        enabled: true
+        state: restarted
+  rescue:
+    - name: Capture Nomad service status after failed restart
+      ansible.builtin.command: systemctl status nomad --no-pager --full
+      register: nomad_restart_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Nomad journal entries after failed restart
+      ansible.builtin.command: journalctl -u nomad --no-pager -n 100
+      register: nomad_restart_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Nomad restart diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Nomad service failed to restart after rendering the server configuration.
+
+          systemctl status nomad --no-pager --full
+          {{ nomad_restart_systemctl_status.stdout | default('') }}
+          {{ nomad_restart_systemctl_status.stderr | default('') }}
+
+          journalctl -u nomad --no-pager -n 100
+          {{ nomad_restart_journalctl_status.stdout | default('') }}
+          {{ nomad_restart_journalctl_status.stderr | default('') }}
+
+- name: Wait for the Nomad API to answer locally
+  block:
+    - name: Wait for the Nomad listener to bind locally
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 4646
+        delay: 1
+        timeout: 10
+      register: nomad_server_api_status
+      retries: 20
+      delay: 10
+      until: nomad_server_api_status is succeeded
+  rescue:
+    - name: Capture Nomad service status after failed API probe
+      ansible.builtin.command: systemctl status nomad --no-pager --full
+      register: nomad_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Nomad journal entries after failed API probe
+      ansible.builtin.command: journalctl -u nomad --no-pager -n 100
+      register: nomad_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Nomad startup diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Nomad listener did not bind on 127.0.0.1:4646
+
+          systemctl status nomad --no-pager --full
+          {{ nomad_systemctl_status.stdout | default('') }}
+          {{ nomad_systemctl_status.stderr | default('') }}
+
+          journalctl -u nomad --no-pager -n 100
+          {{ nomad_journalctl_status.stdout | default('') }}
+          {{ nomad_journalctl_status.stderr | default('') }}
+
+- name: Check for a persisted ACL bootstrap token
+  ansible.builtin.command:
+    argv:
+      - curl
+      - --silent
+      - --show-error
+      - --fail
+      - --cacert
+      - "{{ nomad_tls_dir }}/nomad-ca.pem"
+      - --cert
+      - "{{ nomad_tls_dir }}/nomad-cli.pem"
+      - --key
+      - "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+      - --resolve
+      - "{{ nomad_server_cert_name }}:4646:127.0.0.1"
+      - "https://{{ nomad_server_cert_name }}:4646/v1/status/leader"
+  register: nomad_cluster_leader_status
+  retries: 30
+  delay: 10
+  until:
+    - nomad_cluster_leader_status.rc == 0
+    - (nomad_cluster_leader_status.stdout | trim | length) > 0
+  changed_when: false
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Check for a persisted ACL bootstrap token
+  ansible.builtin.stat:
+    path: "{{ nomad_bootstrap_token_path }}"
+  register: nomad_bootstrap_token_stat
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Bootstrap the Nomad ACL system
+  ansible.builtin.command: nomad acl bootstrap -json
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+  register: nomad_acl_bootstrap
+  retries: "{{ nomad_bootstrap_wait_retries }}"
+  delay: "{{ nomad_bootstrap_wait_delay }}"
+  until: >-
+    nomad_acl_bootstrap.rc == 0 or
+    'ACL bootstrap already done' in (nomad_acl_bootstrap.stderr | default(''))
+  failed_when: false
+  changed_when: nomad_acl_bootstrap.rc == 0
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_bootstrap_token_stat.stat.exists | default(false))
+
+- name: Fail if ACLs were already bootstrapped without a persisted token
+  ansible.builtin.fail:
+    msg: |
+      Nomad ACLs are already bootstrapped, but
+      {{ nomad_bootstrap_token_path }} is missing. Nomad returns the bootstrap
+      SecretID only once. Restore that SecretID to the file with owner root,
+      group {{ nomad_group }}, and mode 0640, then rerun the role.
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_bootstrap_token_stat.stat.exists | default(false))
+    - nomad_acl_bootstrap.rc != 0
+    - "'ACL bootstrap already done' in (nomad_acl_bootstrap.stderr | default(''))"
+
+- name: Fail if ACL bootstrap timed out before Nomad elected a leader
+  ansible.builtin.fail:
+    msg: |
+      Nomad ACL bootstrap did not succeed after
+      {{ (nomad_bootstrap_wait_retries | int) * (nomad_bootstrap_wait_delay | int) }} seconds.
+      Keep the non-bootstrap servers and both clients before the bootstrap
+      server in Ludus host order so the three-server Raft quorum exists first.
+
+      stdout:
+      {{ nomad_acl_bootstrap.stdout | default('') }}
+
+      stderr:
+      {{ nomad_acl_bootstrap.stderr | default('') }}
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_bootstrap_token_stat.stat.exists | default(false))
+    - nomad_acl_bootstrap.rc != 0
+    - "'ACL bootstrap already done' not in (nomad_acl_bootstrap.stderr | default(''))"
+
+- name: Parse ACL bootstrap response
+  ansible.builtin.set_fact:
+    nomad_acl_bootstrap_secret_id: >-
+      {{ (nomad_acl_bootstrap.stdout | from_json)['SecretID'] | default('', true) }}
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_bootstrap_token_stat.stat.exists | default(false))
+    - nomad_acl_bootstrap.rc == 0
+
+- name: Persist ACL bootstrap token
+  ansible.builtin.copy:
+    content: "{{ nomad_acl_bootstrap_secret_id }}\n"
+    dest: "{{ nomad_bootstrap_token_path }}"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_bootstrap_token_stat.stat.exists | default(false))
+    - nomad_acl_bootstrap.rc == 0
+    - nomad_acl_bootstrap_secret_id | length > 0
+  no_log: true
+
+- name: Fail if ACL bootstrap output did not include a SecretID
+  ansible.builtin.fail:
+    msg: >-
+      Nomad ACL bootstrap succeeded, but its JSON response did not contain a
+      non-empty SecretID. Output is withheld to avoid exposing credentials.
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_bootstrap_token_stat.stat.exists | default(false))
+    - nomad_acl_bootstrap.rc == 0
+    - nomad_acl_bootstrap_secret_id | length == 0
+
+- name: Read persisted ACL bootstrap token
+  ansible.builtin.slurp:
+    src: "{{ nomad_bootstrap_token_path }}"
+  register: nomad_bootstrap_token_file
+  no_log: true
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Publish ACL bootstrap token as a fact
+  ansible.builtin.set_fact:
+    nomad_bootstrap_token: "{{ nomad_bootstrap_token_file.content | b64decode | trim }}"
+  no_log: true
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Publish ACL bootstrap token on the controller
+  ansible.builtin.set_fact:
+    nomad_bootstrap_token: "{{ nomad_bootstrap_token_file.content | b64decode | trim }}"
+  delegate_to: localhost
+  delegate_facts: true
+  no_log: true
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Render Nomad observer policy
+  ansible.builtin.file:
+    path: "{{ nomad_acl_artifacts_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Render Nomad observer policy
+  ansible.builtin.template:
+    src: observer-policy.hcl.j2
+    dest: "{{ nomad_observer_policy_path }}"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Check whether the Nomad observer policy already exists
+  ansible.builtin.command: nomad acl policy info {{ nomad_observer_policy_name }}
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  register: nomad_observer_policy_info
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Create the Nomad observer policy
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - acl
+      - policy
+      - apply
+      - -description
+      - Read-only observer access for the Ludus HashiStack lab
+      - "{{ nomad_observer_policy_name }}"
+      - "{{ nomad_observer_policy_path }}"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_observer_policy_info.rc != 0
+
+- name: Check for a persisted Nomad observer token
+  ansible.builtin.stat:
+    path: "{{ nomad_observer_token_path }}"
+  register: nomad_observer_token_stat
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Create the Nomad observer token
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - acl
+      - token
+      - create
+      - -json
+      - -name
+      - Lab Observer Token
+      - -policy
+      - "{{ nomad_observer_policy_name }}"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  register: nomad_observer_token_create
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_observer_token_stat.stat.exists | default(false))
+
+- name: Persist the Nomad observer token
+  ansible.builtin.copy:
+    content: "{{ (nomad_observer_token_create.stdout | from_json).SecretID }}\n"
+    dest: "{{ nomad_observer_token_path }}"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_observer_token_stat.stat.exists | default(false))
+    - nomad_observer_token_create.rc == 0
+  no_log: true
+
+- name: Render the hello-world Nomad job file
+  ansible.builtin.template:
+    src: hello-world.nomad.hcl.j2
+    dest: "{{ nomad_config_dir }}/{{ nomad_demo_job_name }}.nomad"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_demo_job | bool
+
+- name: Install canonical workload-identity fixture files
+  ansible.builtin.copy:
+    src: workload-identity/
+    dest: "{{ nomad_workload_identity_dir }}/"
+    owner: root
+    group: root
+    mode: "0644"
+    directory_mode: "0755"
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_workload_identity_demo | bool
+
+- name: Resolve the two ready dedicated Nomad clients
+  block:
+    - name: Assert the expected Nomad client inventory suffixes
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups['nomad_clients'] |
+            select('match', '.*-nomad-cli1$') | list | length) == 1
+          - >-
+            (groups['nomad_clients'] |
+            select('match', '.*-nomad-cli2$') | list | length) == 1
+        fail_msg: >-
+          nomad_clients must contain exactly one -nomad-cli1 and one
+          -nomad-cli2 inventory member.
+
+    - name: Keep expected Nomad client names in memory
+      ansible.builtin.set_fact:
+        nomad_workload_identity_client1_name: >-
+          {{ groups['nomad_clients'] |
+          select('match', '.*-nomad-cli1$') | first }}
+        nomad_workload_identity_client2_name: >-
+          {{ groups['nomad_clients'] |
+          select('match', '.*-nomad-cli2$') | first }}
+      no_log: true
+
+    - name: Wait for exactly two ready and eligible Nomad clients
+      ansible.builtin.command: nomad node status -json
+      environment:
+        NOMAD_ADDR: https://127.0.0.1:4646
+        NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+        NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+        NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+        NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+        NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+      register: nomad_workload_identity_node_status
+      retries: 30
+      delay: 10
+      until:
+        - nomad_workload_identity_node_status.rc == 0
+        - >-
+          (nomad_workload_identity_node_status.stdout | from_json |
+          selectattr('Status', 'equalto', 'ready') |
+          selectattr('SchedulingEligibility', 'equalto', 'eligible') |
+          list | length) == 2
+        - >-
+          (nomad_workload_identity_node_status.stdout | from_json |
+          selectattr('Status', 'equalto', 'ready') |
+          selectattr('Name', 'equalto', nomad_workload_identity_client1_name) |
+          list | length) == 1
+        - >-
+          (nomad_workload_identity_node_status.stdout | from_json |
+          selectattr('Status', 'equalto', 'ready') |
+          selectattr('Name', 'equalto', nomad_workload_identity_client2_name) |
+          list | length) == 1
+      changed_when: false
+      no_log: true
+
+    - name: Keep the full workload target node IDs in memory
+      ansible.builtin.set_fact:
+        nomad_workload_identity_client1_node_id: >-
+          {{ nomad_workload_identity_node_status.stdout | from_json |
+          selectattr('Name', 'equalto', nomad_workload_identity_client1_name) |
+          map(attribute='ID') | first }}
+        nomad_workload_identity_client2_node_id: >-
+          {{ nomad_workload_identity_node_status.stdout | from_json |
+          selectattr('Name', 'equalto', nomad_workload_identity_client2_name) |
+          map(attribute='ID') | first }}
+      no_log: true
+  rescue:
+    - name: Capture sanitized Nomad client diagnostics
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export NOMAD_TOKEN="$(cat {{ nomad_bootstrap_token_path }})"
+        nomad node status -json |
+          jq '[.[] | {Name, Status, SchedulingEligibility, NodePool}]'
+      args:
+        executable: /bin/bash
+      environment:
+        NOMAD_ADDR: https://127.0.0.1:4646
+        NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+        NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+        NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+        NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+      register: nomad_workload_identity_client_diagnostics
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with sanitized Nomad client diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Expected exactly two ready eligible Nomad clients named with the
+          -nomad-cli1 and -nomad-cli2 suffixes. Node IDs are withheld.
+
+          {{ nomad_workload_identity_client_diagnostics.stdout | default('') }}
+          {{ nomad_workload_identity_client_diagnostics.stderr | default('') }}
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - (nomad_deploy_demo_job | bool) or (nomad_deploy_workload_identity_demo | bool)
+
+- name: Validate Nomad quorum and built-in node pools
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nomad server members -json |
+      jq -e 'length == 3 and all(.[]; .Status == "alive")' >/dev/null
+    nomad node pool list -json |
+      jq -e '[.[].Name] | sort == ["all", "default"]' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  register: nomad_cluster_topology_validation
+  retries: 20
+  delay: 10
+  until: nomad_cluster_topology_validation.rc == 0
+  changed_when: false
+  when: inventory_hostname in groups["nomad_bootstrap"]
+
+- name: Apply task-associated workload-identity policies
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - acl
+      - policy
+      - apply
+      - -namespace=default
+      - "-job={{ item.job }}"
+      - -group=service
+      - -task=consumer
+      - "{{ item.policy }}"
+      - "{{ nomad_workload_identity_dir }}/variable-policy.hcl"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  loop:
+    - job: workload-identity-consumer
+      policy: workload-identity-variable-access
+    - job: workload-identity-consumer-all
+      policy: workload-identity-all-variable-access
+  loop_control:
+    label: "{{ item.policy }}"
+  changed_when: true
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_workload_identity_demo | bool
+
+- name: Create or replace the synthetic workload-identity Variable
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - var
+      - put
+      - -force
+      - "@{{ nomad_workload_identity_dir }}/variable.json"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  changed_when: true
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_workload_identity_demo | bool
+
+- name: Submit the workload-identity fixture jobs
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - job
+      - run
+      - -detach
+      - "-var=target_node_id={{ item.node_id }}"
+      - "-var=target_node_pool={{ item.node_pool }}"
+      - -var=target_namespace=default
+      - "-var=target_region={{ nomad_region }}"
+      - "-var=target_datacenter={{ nomad_datacenter }}"
+      - "{{ nomad_workload_identity_dir }}/{{ item.spec }}"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  loop:
+    - spec: service.nomad.hcl
+      node_id: "{{ nomad_workload_identity_client1_node_id }}"
+      node_pool: default
+    - spec: consumer.nomad.hcl
+      node_id: "{{ nomad_workload_identity_client2_node_id }}"
+      node_pool: default
+    - spec: consumer-all.nomad.hcl
+      node_id: "{{ nomad_workload_identity_client2_node_id }}"
+      node_pool: all
+  loop_control:
+    label: "{{ item.spec }}"
+  changed_when: true
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_workload_identity_demo | bool
+
+- name: Wait for workload-identity allocations on intended clients
+  block:
+    - name: Poll workload-identity allocations
+      ansible.builtin.command:
+        argv:
+          - nomad
+          - job
+          - allocs
+          - -json
+          - "{{ item.job }}"
+      environment:
+        NOMAD_ADDR: https://127.0.0.1:4646
+        NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+        NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+        NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+        NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+        NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+      loop:
+        - job: workload-identity-service
+          node_id: "{{ nomad_workload_identity_client1_node_id }}"
+        - job: workload-identity-consumer
+          node_id: "{{ nomad_workload_identity_client2_node_id }}"
+        - job: workload-identity-consumer-all
+          node_id: "{{ nomad_workload_identity_client2_node_id }}"
+      register: nomad_workload_identity_allocation_wait
+      retries: 30
+      delay: 10
+      until:
+        - nomad_workload_identity_allocation_wait.rc == 0
+        - >-
+          (nomad_workload_identity_allocation_wait.stdout | from_json |
+          selectattr('DesiredStatus', 'equalto', 'run') |
+          list | length) == 1
+        - >-
+          (nomad_workload_identity_allocation_wait.stdout | from_json |
+          selectattr('ClientStatus', 'equalto', 'running') |
+          selectattr('DesiredStatus', 'equalto', 'run') |
+          map(attribute='NodeID') | list) == [item.node_id]
+      changed_when: false
+      no_log: true
+  rescue:
+    - name: Capture sanitized workload-identity diagnostics
+      ansible.builtin.shell: |
+        set -uo pipefail
+        export NOMAD_TOKEN="$(cat {{ nomad_bootstrap_token_path }})"
+        for job in workload-identity-service workload-identity-consumer workload-identity-consumer-all; do
+          echo "job: ${job}"
+          nomad job inspect -json "${job}" 2>/dev/null |
+            jq '(.Job // .) | {ID, Namespace, Status, StatusDescription, NodePool}' || true
+          nomad job allocs -json "${job}" 2>/dev/null |
+            jq '[.[] | {JobID, TaskGroup, ClientStatus, DesiredStatus, NodeName}]' || true
+        done
+      args:
+        executable: /bin/bash
+      environment:
+        NOMAD_ADDR: https://127.0.0.1:4646
+        NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+        NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+        NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+        NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+      register: nomad_workload_identity_allocation_diagnostics
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with workload-identity allocation diagnostics
+      ansible.builtin.fail:
+        msg: |
+          One or more workload-identity allocations did not reach running state
+          on the intended client. IDs and management tokens are withheld.
+
+          {{ nomad_workload_identity_allocation_diagnostics.stdout | default('') }}
+          {{ nomad_workload_identity_allocation_diagnostics.stderr | default('') }}
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_workload_identity_demo | bool
+
+- name: Validate workload-identity job pools, names, policies, and Variable
+  ansible.builtin.shell: |
+    set -euo pipefail
+    expected_rules="$(tr -d '[:space:]' < {{ nomad_workload_identity_dir }}/variable-policy.hcl)"
+    for spec in \
+      'workload-identity-service:default:service-token' \
+      'workload-identity-consumer:default:example-variable-access' \
+      'workload-identity-consumer-all:all:example-all-variable-access'; do
+      IFS=: read -r job pool identity <<<"$spec"
+      nomad job inspect -json "$job" |
+        jq -e --arg pool "$pool" --arg identity "$identity" '
+          (.Job // .) as $job |
+          $job.Status == "running" and $job.NodePool == $pool and
+          ([.. | objects | select(.Name? == $identity)] | length) == 1' >/dev/null
+    done
+    for policy in workload-identity-variable-access workload-identity-all-variable-access; do
+      rules="$(curl --silent --show-error --fail \
+        --cacert "{{ nomad_tls_dir }}/nomad-ca.pem" \
+        --cert "{{ nomad_tls_dir }}/nomad-cli.pem" \
+        --key "{{ nomad_tls_dir }}/nomad-cli-key.pem" \
+        --resolve "{{ nomad_server_cert_name }}:4646:127.0.0.1" \
+        -H "X-Nomad-Token: ${NOMAD_TOKEN}" \
+        "https://{{ nomad_server_cert_name }}:4646/v1/acl/policy/${policy}" |
+        jq -r '.Rules' | tr -d '[:space:]')"
+      test "$rules" = "$expected_rules"
+    done
+    nomad var get -out=json -namespace default examples/workload-identity |
+      jq -e '.Items.example == "synthetic-example-value"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  changed_when: false
+  no_log: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_workload_identity_demo | bool
+
+- name: Submit the hello-world Nomad job
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - job
+      - run
+      - -detach
+      - "{{ nomad_config_dir }}/{{ nomad_demo_job_name }}.nomad"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  changed_when: true
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_demo_job | bool
+
+- name: Wait for the hello-world allocation to run
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nomad job allocs -json {{ nomad_demo_job_name }} |
+      jq -e '
+        [.[] | select(.DesiredStatus == "run")] as $active |
+        ($active | length) == 1 and
+        $active[0].ClientStatus == "running"' >/dev/null
+    nomad job inspect -json {{ nomad_demo_job_name }} |
+      jq -e '(.Job // .) | .Status == "running" and .NodePool == "default"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  register: nomad_demo_job_health
+  retries: 30
+  delay: 10
+  until: nomad_demo_job_health.rc == 0
+  changed_when: false
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - nomad_deploy_demo_job | bool
+
+- name: Ensure hello-world is absent when its fixture is disabled
+  ansible.builtin.command: nomad job stop -purge {{ nomad_demo_job_name }}
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  changed_when: true
+  failed_when: false
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_deploy_demo_job | bool)
+
+- name: Ensure workload-identity jobs are absent when disabled
+  ansible.builtin.command: nomad job stop -purge {{ item }}
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ nomad_bootstrap_token }}"
+  loop:
+    - workload-identity-service
+    - workload-identity-consumer
+    - workload-identity-consumer-all
+  changed_when: true
+  failed_when: false
+  when:
+    - inventory_hostname in groups["nomad_bootstrap"]
+    - not (nomad_deploy_workload_identity_demo | bool)

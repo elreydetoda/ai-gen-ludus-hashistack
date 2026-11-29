@@ -1,0 +1,307 @@
+- name: Validate Consul inventory groups
+  ansible.builtin.assert:
+    that:
+      - groups["consul_servers"] is defined
+      - groups["consul_bootstrap"] is defined
+      - groups["consul_cluster"] is defined
+      - groups["consul_servers"] | length == 3
+      - groups["consul_bootstrap"] | length == 1
+      - groups["consul_cluster"] | length >= 3
+    fail_msg: Expected exactly 3 hosts in consul_servers, 1 host in consul_bootstrap, and a populated consul_cluster group.
+
+- name: Install apt prerequisites
+  ansible.builtin.apt:
+    name: "{{ consul_apt_dependencies }}"
+    state: present
+    update_cache: true
+
+- name: Install HashiCorp apt signing key
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+  args:
+    creates: /usr/share/keyrings/hashicorp-archive-keyring.gpg
+    executable: /bin/bash
+
+- name: Configure HashiCorp apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/hashicorp.list
+    mode: "0644"
+    content: |
+      deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main
+
+- name: Install Consul
+  ansible.builtin.apt:
+    name: "{{ ([ 'consul=' ~ consul_version ] if (consul_version | string | length > 0) else ['consul']) + consul_runtime_packages }}"
+    state: present
+    update_cache: true
+
+- name: Hold Consul package at the configured version
+  ansible.builtin.dpkg_selections:
+    name: consul
+    selection: hold
+  when: consul_version | string | length > 0
+
+- name: Create Consul directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default(consul_group) }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ consul_data_dir }}", owner: "{{ consul_user }}", group: "{{ consul_group }}", mode: "0750" }
+    - { path: "{{ consul_config_dir }}", mode: "0750" }
+    - { path: "{{ consul_tls_dir }}", mode: "0750" }
+    - { path: "{{ consul_token_dir }}", mode: "0750" }
+    - { path: "/etc/systemd/system/consul.service.d", owner: "root", group: "root", mode: "0755" }
+
+- name: Create local PKI workspace on the controller
+  ansible.builtin.file:
+    path: "{{ consul_local_artifacts_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate shared gossip encryption key
+  ansible.builtin.shell: |
+    set -euo pipefail
+    openssl rand -base64 32 > "{{ consul_gossip_key_file }}"
+  args:
+    creates: "{{ consul_gossip_key_file }}"
+    executable: /bin/bash
+  delegate_to: localhost
+  run_once: true
+
+- name: Read shared gossip encryption key
+  ansible.builtin.slurp:
+    src: "{{ consul_gossip_key_file }}"
+  register: consul_gossip_key_slurp
+  delegate_to: localhost
+  run_once: true
+
+- name: Publish shared gossip key as a controller fact
+  ansible.builtin.set_fact:
+    consul_gossip_key: "{{ consul_gossip_key_slurp.content | b64decode | trim }}"
+  delegate_to: localhost
+  delegate_facts: true
+  run_once: true
+
+- name: Render agent certificate OpenSSL config for each Consul node
+  ansible.builtin.template:
+    src: server-cert.cnf.j2
+    dest: "{{ consul_local_artifacts_dir }}/{{ item }}-server-cert.cnf"
+    mode: "0600"
+  vars:
+    consul_cert_host: "{{ item }}"
+    consul_cert_ip: "{{ hostvars[item].ansible_host | default(hostvars[item].ansible_default_ipv4.address) }}"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Render CLI certificate OpenSSL config
+  ansible.builtin.template:
+    src: cli-cert.cnf.j2
+    dest: "{{ consul_local_artifacts_dir }}/cli-cert.cnf"
+    mode: "0600"
+  delegate_to: localhost
+  run_once: true
+
+- name: Check whether Consul agent certificates match this range
+  ansible.builtin.shell: |
+    set -euo pipefail
+    test -s "{{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.pem"
+    openssl x509 -in "{{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.pem" -noout -checkhost "{{ item }}"
+    openssl x509 -in "{{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.pem" -noout -checkip "{{ hostvars[item].ansible_host | default(hostvars[item].ansible_default_ipv4.address) }}"
+  args:
+    executable: /bin/bash
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  register: consul_agent_certificate_checks
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  run_once: true
+
+- name: Remove stale Consul agent certificate requests
+  ansible.builtin.file:
+    path: "{{ consul_local_artifacts_dir }}/{{ item.item }}-consul-agent.csr"
+    state: absent
+  loop: "{{ consul_agent_certificate_checks.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc != 0
+  delegate_to: localhost
+  run_once: true
+
+- name: Remove stale Consul agent certificates
+  ansible.builtin.file:
+    path: "{{ consul_local_artifacts_dir }}/{{ item.item }}-consul-agent.pem"
+    state: absent
+  loop: "{{ consul_agent_certificate_checks.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc != 0
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate Consul CA private key
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ consul_ca_key_file }} 4096
+  args:
+    creates: "{{ consul_ca_key_file }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate Consul CA certificate
+  ansible.builtin.command:
+    cmd: openssl req -x509 -new -nodes -key {{ consul_ca_key_file }} -sha256 -days 3650 -out {{ consul_ca_cert_file }} -subj /CN={{ consul_ca_common_name }}
+  args:
+    creates: "{{ consul_ca_cert_file }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate agent certificate private keys
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ consul_local_artifacts_dir }}/{{ item }}-consul-agent-key.pem 4096
+  args:
+    creates: "{{ consul_local_artifacts_dir }}/{{ item }}-consul-agent-key.pem"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate agent certificate requests
+  ansible.builtin.command:
+    cmd: openssl req -new -key {{ consul_local_artifacts_dir }}/{{ item }}-consul-agent-key.pem -out {{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.csr -config {{ consul_local_artifacts_dir }}/{{ item }}-server-cert.cnf
+  args:
+    creates: "{{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.csr"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Sign agent certificates
+  ansible.builtin.command:
+    cmd: openssl x509 -req -in {{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.csr -CA {{ consul_ca_cert_file }} -CAkey {{ consul_ca_key_file }} -CAcreateserial -out {{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.pem -days 3650 -sha256 -extensions v3_req -extfile {{ consul_local_artifacts_dir }}/{{ item }}-server-cert.cnf
+  args:
+    creates: "{{ consul_local_artifacts_dir }}/{{ item }}-consul-agent.pem"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate CLI certificate private key
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ consul_local_artifacts_dir }}/consul-cli-key.pem 4096
+  args:
+    creates: "{{ consul_local_artifacts_dir }}/consul-cli-key.pem"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate CLI certificate request
+  ansible.builtin.command:
+    cmd: openssl req -new -key {{ consul_local_artifacts_dir }}/consul-cli-key.pem -out {{ consul_local_artifacts_dir }}/consul-cli.csr -config {{ consul_local_artifacts_dir }}/cli-cert.cnf
+  args:
+    creates: "{{ consul_local_artifacts_dir }}/consul-cli.csr"
+  delegate_to: localhost
+  run_once: true
+
+- name: Sign CLI certificate
+  ansible.builtin.command:
+    cmd: openssl x509 -req -in {{ consul_local_artifacts_dir }}/consul-cli.csr -CA {{ consul_ca_cert_file }} -CAkey {{ consul_ca_key_file }} -CAcreateserial -out {{ consul_local_artifacts_dir }}/consul-cli.pem -days 3650 -sha256 -extensions v3_req -extfile {{ consul_local_artifacts_dir }}/cli-cert.cnf
+  args:
+    creates: "{{ consul_local_artifacts_dir }}/consul-cli.pem"
+  delegate_to: localhost
+  run_once: true
+
+- name: Install Consul CA certificate
+  ansible.builtin.copy:
+    src: "{{ consul_ca_cert_file }}"
+    dest: "{{ consul_tls_dir }}/consul-ca.pem"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0644"
+
+- name: Install shared gossip key
+  ansible.builtin.copy:
+    content: "{{ hostvars['localhost'].consul_gossip_key }}\n"
+    dest: "{{ consul_tls_dir }}/gossip.key"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+
+- name: Install node-specific Consul agent certificate
+  ansible.builtin.copy:
+    src: "{{ consul_local_artifacts_dir }}/{{ inventory_hostname }}-consul-agent.pem"
+    dest: "{{ consul_tls_dir }}/consul-agent.pem"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0644"
+
+- name: Install node-specific Consul agent private key
+  ansible.builtin.copy:
+    src: "{{ consul_local_artifacts_dir }}/{{ inventory_hostname }}-consul-agent-key.pem"
+    dest: "{{ consul_tls_dir }}/consul-agent-key.pem"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+
+- name: Install Consul CLI certificate
+  ansible.builtin.copy:
+    src: "{{ consul_local_artifacts_dir }}/consul-cli.pem"
+    dest: "{{ consul_tls_dir }}/consul-cli.pem"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0644"
+
+- name: Install Consul CLI key
+  ansible.builtin.copy:
+    src: "{{ consul_local_artifacts_dir }}/consul-cli-key.pem"
+    dest: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+
+- name: Install Consul service hardening override
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/consul.service.d/override.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Service]
+      LimitNOFILE=131072
+      TimeoutStartSec=15min
+      TasksMax=infinity
+      NoNewPrivileges=true
+      ProtectHome=true
+      ProtectSystem=full
+      PrivateTmp=true
+      ProtectControlGroups=true
+      ProtectKernelModules=true
+      ProtectKernelTunables=true
+
+- name: Install Consul CLI environment profile
+  ansible.builtin.copy:
+    dest: "{{ consul_cli_env_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      export CONSUL_HTTP_ADDR=https://127.0.0.1:8501
+      export CONSUL_CACERT={{ consul_tls_dir }}/consul-ca.pem
+      export CONSUL_CLIENT_CERT={{ consul_tls_dir }}/consul-cli.pem
+      export CONSUL_CLIENT_KEY={{ consul_tls_dir }}/consul-cli-key.pem
+      export CONSUL_TLS_SERVER_NAME={{ consul_tls_server_name }}
+
+- name: Reload systemd after Consul service override changes
+  ansible.builtin.systemd_service:
+    daemon_reload: true

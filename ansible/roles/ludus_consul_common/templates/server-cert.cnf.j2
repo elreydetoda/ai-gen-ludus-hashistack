@@ -1,0 +1,22 @@
+[ req ]
+default_bits = 4096
+distinguished_name = req_distinguished_name
+req_extensions = v3_req
+prompt = no
+
+[ req_distinguished_name ]
+CN = {{ consul_tls_server_name }}
+
+[ v3_req ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
+subjectAltName = @alt_names
+
+[ alt_names ]
+DNS.1 = {{ consul_tls_server_name }}
+DNS.2 = localhost
+DNS.3 = {{ consul_cert_host }}
+DNS.4 = {{ consul_cert_host }}.node.{{ consul_datacenter }}.{{ consul_domain }}
+IP.1 = 127.0.0.1
+IP.2 = {{ consul_cert_ip }}

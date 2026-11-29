@@ -1,0 +1,12 @@
+galaxy_info:
+  author: codex
+  role_name: ludus_vault_common
+  namespace: codex
+  description: Shared install, PKI, CLI, and hardening for the Ludus Vault lab
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+dependencies: []

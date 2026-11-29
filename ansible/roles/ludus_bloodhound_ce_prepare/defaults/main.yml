@@ -1,0 +1,3 @@
+ludus_bloodhound_ce_install_path: /opt/bloodhound
+ludus_bloodhound_image_repository: specterops/bloodhound
+ludus_bloodhound_tag: "9.0.2"

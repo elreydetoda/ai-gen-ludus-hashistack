@@ -1,0 +1,11 @@
+galaxy_info:
+  author: OpenAI
+  description: Reset the dedicated BloodHound CE host when the pinned tag changes so the upstream Ludus role reinstalls the requested version.
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+
+dependencies: []

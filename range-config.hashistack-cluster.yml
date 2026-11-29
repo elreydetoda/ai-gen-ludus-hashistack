@@ -1,0 +1,343 @@
+# yaml-language-server: $schema=https://docs.ludus.cloud/schemas/range-config.json
+# getting an error with debian 11, so specifying the router as debian 12
+router:
+  vm_name: "{{ range_id }}-router-debian12-x64"
+  hostname: "{{ range_id }}-router"
+  template: debian-12-x64-server-template
+  ram_gb: 2
+  cpus: 2
+ludus:
+  - vm_name: "{{ range_id }}-consul-srv2"
+    hostname: "{{ range_id }}-consul-srv2"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 22
+    ram_gb: 2
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_server
+    ansible_groups:
+      - consul_cluster
+      - consul_servers
+
+  - vm_name: "{{ range_id }}-consul-srv3"
+    hostname: "{{ range_id }}-consul-srv3"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 23
+    ram_gb: 2
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_server
+    ansible_groups:
+      - consul_cluster
+      - consul_servers
+
+  - vm_name: "{{ range_id }}-consul-srv1"
+    hostname: "{{ range_id }}-consul-srv1"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 21
+    ram_gb: 2
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_server
+      - ludus_consul_bootstrap
+    ansible_groups:
+      - consul_cluster
+      - consul_servers
+      - consul_bootstrap
+
+  - vm_name: "{{ range_id }}-vault-srv1"
+    hostname: "{{ range_id }}-vault-srv1"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 31
+    ram_gb: 2
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_vault_common
+      - ludus_vault_server
+    ansible_groups:
+      - vault_cluster
+      - vault_servers
+      - vault_bootstrap
+
+  - vm_name: "{{ range_id }}-vault-srv2"
+    hostname: "{{ range_id }}-vault-srv2"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 32
+    ram_gb: 2
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_vault_common
+      - ludus_vault_server
+    ansible_groups:
+      - vault_cluster
+      - vault_servers
+
+  - vm_name: "{{ range_id }}-vault-srv3"
+    hostname: "{{ range_id }}-vault-srv3"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 33
+    ram_gb: 2
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_vault_common
+      - ludus_vault_server
+    ansible_groups:
+      - vault_cluster
+      - vault_servers
+
+  - vm_name: "{{ range_id }}-nomad-srv2"
+    hostname: "{{ range_id }}-nomad-srv2"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 12
+    ram_gb: 4
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_client
+      - ludus_nomad_common
+      - ludus_nomad_server
+    ansible_groups:
+      - consul_cluster
+      - consul_clients
+      - nomad_cluster
+      - nomad_servers
+
+  - vm_name: "{{ range_id }}-nomad-srv3"
+    hostname: "{{ range_id }}-nomad-srv3"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 13
+    ram_gb: 4
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_client
+      - ludus_nomad_common
+      - ludus_nomad_server
+    ansible_groups:
+      - consul_cluster
+      - consul_clients
+      - nomad_cluster
+      - nomad_servers
+
+  - vm_name: "{{ range_id }}-nomad-cli1"
+    hostname: "{{ range_id }}-nomad-cli1"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 14
+    ram_gb: 4
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_client
+      - ludus_nomad_common
+      - ludus_nomad_client
+    ansible_groups:
+      - consul_cluster
+      - consul_clients
+      - nomad_cluster
+      - nomad_clients
+
+  - vm_name: "{{ range_id }}-nomad-cli2"
+    hostname: "{{ range_id }}-nomad-cli2"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 15
+    ram_gb: 4
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_client
+      - ludus_nomad_common
+      - ludus_nomad_client
+    ansible_groups:
+      - consul_cluster
+      - consul_clients
+      - nomad_cluster
+      - nomad_clients
+
+  - vm_name: "{{ range_id }}-nomad-srv1"
+    hostname: "{{ range_id }}-nomad-srv1"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 11
+    ram_gb: 4
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_consul_common
+      - ludus_consul_client
+      - ludus_nomad_common
+      - ludus_nomad_server
+      - ludus_hashistack_integration
+    ansible_groups:
+      - consul_cluster
+      - consul_clients
+      - nomad_cluster
+      - nomad_servers
+      - nomad_bootstrap
+
+  - vm_name: "{{ range_id }}-bloodhound-ce"
+    hostname: "{{ range_id }}-bloodhound-ce"
+    template: debian-12-x64-server-template
+    vlan: 50
+    ip_last_octet: 41
+    ram_gb: 8
+    cpus: 2
+    linux:
+      packages:
+        - curl
+        - gpg
+        - jq
+        - unzip
+    roles:
+      - ludus_bloodhound_ce_prepare
+      - badsectorlabs.ludus_bloodhound_ce
+      - ludus_bloodhound_ce_validate
+    ansible_groups:
+      - bloodhound_ce_servers
+
+global_role_vars:
+  hashistack_seed_sample_data: true
+  hashistack_deploy_sample_workloads: true
+
+  consul_datacenter: dc1
+  consul_domain: consul
+  consul_version: "1.22.5-1"
+  consul_log_level: INFO
+  consul_ui_enabled: true
+  consul_enable_sample_data: true
+  consul_prometheus_retention_time: 24h
+  consul_tls_min_version: TLSv1_2
+  consul_autopilot_cleanup_dead_servers: true
+  consul_autopilot_last_contact_threshold: 500ms
+  consul_autopilot_max_trailing_logs: 250
+  consul_autopilot_server_stabilization_time: 10s
+  consul_autopilot_min_quorum: 3
+
+  vault_cluster_name: ludus-vault
+  vault_version: ""
+  vault_ui_enabled: true
+  vault_enable_file_audit: true
+  vault_seed_sample_data: true
+  vault_key_shares: 5
+  vault_key_threshold: 3
+  vault_sample_mount_path: lab-secrets
+  vault_sample_secret_path: applications/payroll
+  vault_sample_policy_name: lab-readonly
+  vault_tls_min_version: tls12
+
+  nomad_datacenter: dc1
+  nomad_region: global
+  nomad_version: "2.1.1-1"
+  nomad_client_node_class: workload
+  nomad_verify_https_client: false
+  nomad_deploy_demo_job: true
+  nomad_deploy_workload_identity_demo: true
+  nomad_demo_job_name: hello-world
+  nomad_demo_message: hello from nomad
+  nomad_demo_port: 8000
+  nomad_consul_workload_auth_method: nomad-workloads
+  nomad_consul_workload_audience: consul.io
+  nomad_vault_jwt_auth_backend_path: jwt-nomad
+  nomad_vault_role: nomad-workloads
+  nomad_vault_default_audience: vault.io
+
+  ludus_bloodhound_ce_install_path: /opt/bloodhound
+  ludus_bloodhound_listen_only_localhost: false
+  ludus_bloodhound_port: "8080"
+  ludus_bloodhound_tag: "9.0.2"
+
+network:
+  inter_vlan_default: REJECT
+  external_default: ACCEPT
+  always_blocked_networks:
+    - 10.42.0.0/16
+
+defaults:
+  snapshot_with_RAM: true
+  stale_hours: 0
+  ad_domain_functional_level: Win2012R2
+  ad_forest_functional_level: Win2012R2
+  ad_domain_admin: domainadmin
+  ad_domain_admin_password: password
+  ad_domain_user: domainuser
+  ad_domain_user_password: password
+  ad_domain_safe_mode_password: password
+  timezone: America/New_York
+  enable_dynamic_wallpaper: true

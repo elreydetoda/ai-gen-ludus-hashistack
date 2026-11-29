@@ -1,0 +1,7 @@
+{
+  "Namespace": "default",
+  "Path": "examples/workload-identity",
+  "Items": {
+    "example": "synthetic-example-value"
+  }
+}

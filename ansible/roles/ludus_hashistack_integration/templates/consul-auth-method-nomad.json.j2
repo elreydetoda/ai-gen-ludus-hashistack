@@ -1,0 +1,18 @@
+{
+  "Name": "{{ nomad_consul_workload_auth_method }}",
+  "Type": "jwt",
+  "Description": "Nomad workload identities for Consul service and task authentication",
+  "TokenLocality": "local",
+  "Config": {
+    "JWKSURL": "https://{{ hostvars[groups['nomad_bootstrap'][0]].ansible_host | default(hostvars[groups['nomad_bootstrap'][0]].ansible_default_ipv4.address) }}:4646/.well-known/jwks.json",
+    "JWKSCACert": {{ lookup('file', hashistack_nomad_controller_ca_path) | to_json }},
+    "JWTSupportedAlgs": ["RS256"],
+    "BoundAudiences": ["{{ nomad_consul_workload_audience }}"],
+    "ClaimMappings": {
+      "nomad_namespace": "nomad_namespace",
+      "nomad_job_id": "nomad_job_id",
+      "nomad_task": "nomad_task",
+      "nomad_service": "nomad_service"
+    }
+  }
+}

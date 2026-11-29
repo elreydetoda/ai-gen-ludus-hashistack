@@ -1,0 +1,5 @@
+- name: restart vault
+  ansible.builtin.systemd:
+    name: vault
+    enabled: true
+    state: restarted

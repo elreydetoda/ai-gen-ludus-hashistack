@@ -1,0 +1,65 @@
+datacenter = "{{ consul_datacenter }}"
+primary_datacenter = "{{ consul_datacenter }}"
+domain = "{{ consul_domain }}"
+data_dir = "{{ consul_data_dir }}"
+node_name = "{{ inventory_hostname }}"
+server = true
+bootstrap_expect = {{ groups["consul_servers"] | length }}
+bind_addr = "0.0.0.0"
+client_addr = "0.0.0.0"
+advertise_addr = "{{ ansible_host | default(ansible_default_ipv4.address) }}"
+retry_join = [{% for host in groups["consul_servers"] if host != inventory_hostname %}"{{ hostvars[host].ansible_host | default(hostvars[host].ansible_default_ipv4.address) }}"{% if not loop.last %}, {% endif %}{% endfor %}]
+encrypt = "{{ hostvars['localhost'].consul_gossip_key }}"
+rejoin_after_leave = true
+log_level = "{{ consul_log_level }}"
+
+ports {
+  http = -1
+  https = 8501
+  grpc = -1
+  grpc_tls = 8503
+  dns = 8600
+}
+
+ui_config {
+  enabled = {{ 'true' if consul_ui_enabled | bool else 'false' }}
+}
+
+acl {
+  enabled = true
+  default_policy = "deny"
+  enable_token_persistence = true
+}
+
+tls {
+  defaults {
+    ca_file = "{{ consul_tls_dir }}/consul-ca.pem"
+    cert_file = "{{ consul_tls_dir }}/consul-agent.pem"
+    key_file = "{{ consul_tls_dir }}/consul-agent-key.pem"
+    verify_incoming = true
+    verify_outgoing = true
+    tls_min_version = "{{ consul_tls_min_version }}"
+  }
+
+  internal_rpc {
+    verify_server_hostname = true
+  }
+}
+
+autopilot {
+  cleanup_dead_servers = {{ 'true' if consul_autopilot_cleanup_dead_servers | bool else 'false' }}
+  last_contact_threshold = "{{ consul_autopilot_last_contact_threshold }}"
+  max_trailing_logs = {{ consul_autopilot_max_trailing_logs }}
+  server_stabilization_time = "{{ consul_autopilot_server_stabilization_time }}"
+  min_quorum = {{ consul_autopilot_min_quorum }}
+}
+
+telemetry {
+  disable_hostname = true
+  prometheus_retention_time = "{{ consul_prometheus_retention_time }}"
+}
+
+node_meta {
+  role = "consul-server"
+  lab = "ludus"
+}

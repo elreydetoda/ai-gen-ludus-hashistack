@@ -1,0 +1,5 @@
+{
+  "jwks_url": "https://{{ hostvars[groups['nomad_bootstrap'][0]].ansible_host | default(hostvars[groups['nomad_bootstrap'][0]].ansible_default_ipv4.address) }}:4646/.well-known/jwks.json",
+  "jwks_ca_pem": {{ lookup('file', hashistack_nomad_controller_ca_path) | to_json }},
+  "jwt_supported_algs": ["RS256", "EdDSA"]
+}

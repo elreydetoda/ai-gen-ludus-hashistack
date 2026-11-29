@@ -1,0 +1,75 @@
+- name: Verify the BloodHound CE compose file exists
+  ansible.builtin.stat:
+    path: "{{ ludus_bloodhound_ce_install_path }}/docker-compose.yml"
+  register: bloodhound_ce_compose_file
+
+- name: Verify the BloodHound CE environment file exists
+  ansible.builtin.stat:
+    path: "{{ ludus_bloodhound_ce_install_path }}/.env"
+  register: bloodhound_ce_env_file
+
+- name: Fail when the BloodHound CE compose file is missing
+  ansible.builtin.fail:
+    msg: >-
+      BloodHound CE did not render {{ ludus_bloodhound_ce_install_path }}/docker-compose.yml.
+      The upstream role may not have completed successfully.
+  when: not (bloodhound_ce_compose_file.stat.exists | default(false))
+
+- name: Fail when the BloodHound CE environment file is missing
+  ansible.builtin.fail:
+    msg: >-
+      BloodHound CE did not render {{ ludus_bloodhound_ce_install_path }}/.env.
+      The upstream role may not have completed successfully.
+  when: not (bloodhound_ce_env_file.stat.exists | default(false))
+
+- name: Read the rendered BloodHound CE environment file
+  ansible.builtin.slurp:
+    src: "{{ ludus_bloodhound_ce_install_path }}/.env"
+  register: bloodhound_ce_env_content
+
+- name: Assert the rendered BloodHound CE environment file references the requested tag
+  ansible.builtin.assert:
+    that:
+      - (bloodhound_ce_env_content.content | b64decode) is search('(?m)^BLOODHOUND_TAG=' ~ (ludus_bloodhound_tag | regex_escape) ~ '$')
+    fail_msg: >-
+      BloodHound CE environment file exists, but it does not reference the requested tag {{ ludus_bloodhound_tag }}.
+
+- name: Capture the running BloodHound CE container images
+  ansible.builtin.command: docker ps --format '{{ "{{.Image}}" }}'
+  register: bloodhound_ce_running_images
+  changed_when: false
+
+- name: Assert the running BloodHound CE container image matches the requested tag
+  ansible.builtin.assert:
+    that:
+      - (ludus_bloodhound_image_repository ~ ':' ~ ludus_bloodhound_tag) in (bloodhound_ce_running_images.stdout_lines | default([]))
+    fail_msg: >-
+      BloodHound CE is running, but the active container image does not match {{ ludus_bloodhound_image_repository }}:{{ ludus_bloodhound_tag }}.
+
+- name: Wait for the BloodHound CE web listener to bind locally
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ ludus_bloodhound_port | int }}"
+    delay: 5
+    timeout: "{{ ludus_bloodhound_validate_timeout }}"
+
+- name: Validate the BloodHound CE web UI responds
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ludus_bloodhound_port }}/"
+    method: GET
+    follow_redirects: all
+    return_content: true
+    status_code: 200
+  register: bloodhound_ce_ui
+  retries: 30
+  delay: "{{ ludus_bloodhound_validate_delay }}"
+  until:
+    - bloodhound_ce_ui.status == 200
+    - (bloodhound_ce_ui.content | default('') | length) > 0
+  changed_when: false
+
+- name: Assert the BloodHound CE web UI looks valid
+  ansible.builtin.assert:
+    that:
+      - bloodhound_ce_ui.content is search('(?i)bloodhound|<html|<!doctype html')
+    fail_msg: BloodHound CE responded on port {{ ludus_bloodhound_port }}, but the response body did not look like the expected web UI.

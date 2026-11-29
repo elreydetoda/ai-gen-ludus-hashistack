@@ -1,0 +1,12 @@
+galaxy_info:
+  author: codex
+  role_name: ludus_consul_bootstrap
+  namespace: codex
+  description: Consul ACL bootstrap, token management, and optional seed data for the Ludus Consul lab
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+dependencies: []

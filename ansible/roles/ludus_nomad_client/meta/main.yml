@@ -1,0 +1,12 @@
+galaxy_info:
+  author: codex
+  role_name: ludus_nomad_client
+  namespace: codex
+  description: Nomad client configuration for the Ludus HashiStack lab
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+dependencies: []

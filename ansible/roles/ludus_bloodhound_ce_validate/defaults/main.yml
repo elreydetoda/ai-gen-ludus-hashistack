@@ -1,0 +1,6 @@
+ludus_bloodhound_ce_install_path: /opt/bloodhound
+ludus_bloodhound_image_repository: specterops/bloodhound
+ludus_bloodhound_port: "8080"
+ludus_bloodhound_tag: "9.0.2"
+ludus_bloodhound_validate_timeout: 900
+ludus_bloodhound_validate_delay: 10

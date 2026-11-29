@@ -1,0 +1,95 @@
+job "{{ workload.job_name }}" {
+  region      = "{{ nomad_region }}"
+  datacenters = ["{{ nomad_datacenter }}"]
+  type        = "service"
+
+  constraint {
+    attribute = "${node.unique.name}"
+    operator  = "="
+    value     = "{{ workload_target_node }}"
+  }
+
+  group "{{ workload.group_name }}" {
+    count = 1
+
+    consul {}
+
+    network {
+      mode = "host"
+
+      port "http" {
+        static = {{ workload.service_port }}
+      }
+    }
+
+    service {
+      name         = "{{ workload.service_name }}"
+      provider     = "consul"
+      port         = "http"
+      address_mode = "host"
+      tags         = ["hashistack", "vault", "scope:{{ workload.task_name }}"]
+
+      identity {
+        aud = ["{{ nomad_consul_workload_audience }}"]
+        ttl = "1h"
+      }
+
+      check {
+        name     = "http"
+        type     = "http"
+        path     = "/"
+        interval = "10s"
+        timeout  = "2s"
+      }
+    }
+
+    task "{{ workload.task_name }}" {
+      driver = "exec"
+      user   = "nomad"
+
+      vault {
+        role = "{{ workload.vault_role_name }}"
+      }
+
+      identity {
+        name = "vault_default"
+        aud  = ["{{ nomad_vault_default_audience }}"]
+        ttl  = "1h"
+      }
+
+      identity {
+        name = "consul_default"
+        aud  = ["{{ nomad_consul_workload_audience }}"]
+        ttl  = "1h"
+      }
+
+      template {
+        destination = "local/index.html"
+        perms       = "0600"
+        data        = <<EOH
+workload={{ workload.service_name }}
+target_node={{ workload_target_node }}
+shared_message={{ '{{' }} with secret "{{ vault_sample_mount_path }}/data/{{ hashistack_shared_secret_path }}" {{ '}}' }}{{ '{{' }} .Data.data.message {{ '}}' }}{{ '{{' }} end {{ '}}' }}
+job_message={{ '{{' }} with secret "{{ vault_sample_mount_path }}/data/{{ workload.job_secret_path }}" {{ '}}' }}{{ '{{' }} .Data.data.message {{ '}}' }}{{ '{{' }} end {{ '}}' }}
+task_message={{ '{{' }} with secret "{{ vault_sample_mount_path }}/data/{{ workload.task_secret_path }}" {{ '}}' }}{{ '{{' }} .Data.data.message {{ '}}' }}{{ '{{' }} end {{ '}}' }}
+EOH
+      }
+
+      config {
+        command = "/usr/bin/python3"
+        args = [
+          "-m",
+          "http.server",
+          "${NOMAD_PORT_http}",
+          "--directory",
+          "local",
+        ]
+      }
+
+      resources {
+        cpu    = 100
+        memory = 128
+      }
+    }
+  }
+}

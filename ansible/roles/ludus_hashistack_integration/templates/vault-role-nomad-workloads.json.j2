@@ -1,0 +1,20 @@
+{
+  "role_type": "jwt",
+  "bound_audiences": ["{{ nomad_vault_default_audience }}"],
+  "bound_claims": {
+    "nomad_namespace": "default",
+    "nomad_job_id": "{{ workload.job_name }}",
+    "nomad_task": "{{ workload.task_name }}"
+  },
+  "user_claim": "/nomad_job_id",
+  "user_claim_json_pointer": true,
+  "claim_mappings": {
+    "nomad_namespace": "nomad_namespace",
+    "nomad_job_id": "nomad_job_id",
+    "nomad_task": "nomad_task"
+  },
+  "token_type": "service",
+  "token_policies": ["{{ workload.vault_policy_name }}"],
+  "token_period": "{{ nomad_vault_token_period }}",
+  "token_explicit_max_ttl": 0
+}

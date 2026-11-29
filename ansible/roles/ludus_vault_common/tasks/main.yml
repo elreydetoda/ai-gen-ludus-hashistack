@@ -1,0 +1,250 @@
+- name: Validate Vault inventory groups
+  ansible.builtin.assert:
+    that:
+      - groups["vault_servers"] is defined
+      - groups["vault_bootstrap"] is defined
+      - groups["vault_servers"] | length == 3
+      - groups["vault_bootstrap"] | length == 1
+    fail_msg: Expected exactly 3 hosts in vault_servers and exactly 1 host in vault_bootstrap.
+
+- name: Install apt prerequisites
+  ansible.builtin.apt:
+    name: "{{ vault_apt_dependencies }}"
+    state: present
+    update_cache: true
+
+- name: Install HashiCorp apt signing key
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+  args:
+    creates: /usr/share/keyrings/hashicorp-archive-keyring.gpg
+    executable: /bin/bash
+
+- name: Configure HashiCorp apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/hashicorp.list
+    mode: "0644"
+    content: |
+      deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main
+
+- name: Build Vault package selection
+  ansible.builtin.set_fact:
+    vault_package_selection: "{{ ['vault=' ~ vault_version] if (vault_version | string | length > 0) else ['vault'] }}"
+
+- name: Install Vault and runtime packages
+  ansible.builtin.apt:
+    name: "{{ vault_package_selection + vault_runtime_packages }}"
+    state: present
+    update_cache: true
+
+- name: Hold Vault package at the configured version
+  ansible.builtin.dpkg_selections:
+    name: vault
+    selection: hold
+  when: vault_hold_package | bool
+
+- name: Create Vault directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ vault_data_dir }}", owner: "{{ vault_user }}", group: "{{ vault_group }}", mode: "0750" }
+    - { path: "{{ vault_config_dir }}", owner: "{{ vault_user }}", group: "{{ vault_group }}", mode: "0750" }
+    - { path: "{{ vault_tls_dir }}", owner: "{{ vault_user }}", group: "{{ vault_group }}", mode: "0750" }
+    - { path: "{{ vault_log_dir }}", owner: "{{ vault_user }}", group: "{{ vault_group }}", mode: "0750" }
+    - { path: "/etc/systemd/system/vault.service.d", owner: "root", group: "root", mode: "0755" }
+
+- name: Create local PKI workspace on the controller
+  ansible.builtin.file:
+    path: "{{ vault_local_artifacts_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  run_once: true
+
+- name: Remove obsolete Vault API mTLS artifacts from the controller
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ vault_local_artifacts_dir }}/vault-cli.cnf"
+    - "{{ vault_local_artifacts_dir }}/vault-cli.csr"
+    - "{{ vault_local_artifacts_dir }}/vault-cli.pem"
+    - "{{ vault_local_artifacts_dir }}/vault-cli-key.pem"
+    - "{{ vault_local_artifacts_dir }}/vault-nomad-client.cnf"
+    - "{{ vault_local_artifacts_dir }}/vault-nomad-client.csr"
+    - "{{ vault_local_artifacts_dir }}/vault-nomad-client.pem"
+    - "{{ vault_local_artifacts_dir }}/vault-nomad-client-key.pem"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate Vault CA private key
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ vault_ca_key_path }} 4096
+  args:
+    creates: "{{ vault_ca_key_path }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Generate Vault CA certificate
+  ansible.builtin.command:
+    cmd: openssl req -x509 -new -nodes -key {{ vault_ca_key_path }} -sha256 -days 3650 -out {{ vault_ca_cert_path }} -subj /CN=vault-ca
+  args:
+    creates: "{{ vault_ca_cert_path }}"
+  delegate_to: localhost
+  run_once: true
+
+- name: Render node certificate OpenSSL config
+  vars:
+    vault_node_cert_config_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.cnf"
+  ansible.builtin.template:
+    src: node-cert.cnf.j2
+    dest: "{{ vault_node_cert_config_path }}"
+    mode: "0600"
+  delegate_to: localhost
+
+- name: Check whether the Vault node certificate matches this range
+  vars:
+    vault_node_cert_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.pem"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    test -s "{{ vault_node_cert_path }}"
+    openssl x509 -in "{{ vault_node_cert_path }}" -noout -checkhost "{{ inventory_hostname }}"
+    openssl x509 -in "{{ vault_node_cert_path }}" -noout -checkip "{{ ansible_host | default(ansible_default_ipv4.address) }}"
+  args:
+    executable: /bin/bash
+  register: vault_node_certificate_check
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+
+- name: Remove a stale Vault node request and certificate
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.csr"
+    - "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.pem"
+  when: vault_node_certificate_check.rc != 0
+  delegate_to: localhost
+
+- name: Generate node certificate private key
+  vars:
+    vault_node_key_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault-key.pem"
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ vault_node_key_path }} 4096
+  args:
+    creates: "{{ vault_node_key_path }}"
+  delegate_to: localhost
+
+- name: Generate node certificate request
+  vars:
+    vault_node_key_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault-key.pem"
+    vault_node_csr_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.csr"
+    vault_node_cert_config_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.cnf"
+  ansible.builtin.command:
+    cmd: openssl req -new -key {{ vault_node_key_path }} -out {{ vault_node_csr_path }} -config {{ vault_node_cert_config_path }}
+  args:
+    creates: "{{ vault_node_csr_path }}"
+  delegate_to: localhost
+
+- name: Sign node certificate
+  vars:
+    vault_node_cert_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.pem"
+    vault_node_csr_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.csr"
+    vault_node_cert_config_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.cnf"
+  ansible.builtin.command:
+    cmd: openssl x509 -req -in {{ vault_node_csr_path }} -CA {{ vault_ca_cert_path }} -CAkey {{ vault_ca_key_path }} -CAserial {{ vault_local_artifacts_dir }}/vault-ca.srl -CAcreateserial -out {{ vault_node_cert_path }} -days 3650 -sha256 -extensions v3_req -extfile {{ vault_node_cert_config_path }}
+  args:
+    creates: "{{ vault_node_cert_path }}"
+  delegate_to: localhost
+
+- name: Install shared CA certificate
+  ansible.builtin.copy:
+    src: "{{ vault_ca_cert_path }}"
+    dest: "{{ vault_tls_dir }}/vault-ca.pem"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0644"
+
+- name: Install node certificate
+  vars:
+    vault_node_cert_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault.pem"
+  ansible.builtin.copy:
+    src: "{{ vault_node_cert_path }}"
+    dest: "{{ vault_tls_dir }}/vault-agent.pem"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0644"
+
+- name: Install node private key
+  vars:
+    vault_node_key_path: "{{ vault_local_artifacts_dir }}/{{ inventory_hostname }}-vault-key.pem"
+  ansible.builtin.copy:
+    src: "{{ vault_node_key_path }}"
+    dest: "{{ vault_tls_dir }}/vault-agent-key.pem"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0640"
+
+- name: Remove obsolete Vault API client credentials from Vault nodes
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ vault_tls_dir }}/vault-cli.pem"
+    - "{{ vault_tls_dir }}/vault-cli-key.pem"
+
+- name: Install Vault service hardening override
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/vault.service.d/override.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Service]
+      Environment=VAULT_ENABLE_FILE_PERMISSIONS_CHECK=true
+      LimitNOFILE=65536
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+      ProtectSystem=full
+      ProtectHome=read-only
+      UMask=0027
+
+- name: Install Vault audit logrotate policy
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/vault-audit
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {{ vault_audit_log_path }} {
+          daily
+          rotate 14
+          compress
+          delaycompress
+          missingok
+          notifempty
+          create 0640 {{ vault_user }} {{ vault_group }}
+          postrotate
+              /bin/systemctl kill -s HUP vault.service >/dev/null 2>&1 || true
+          endscript
+      }
+
+- name: Install Vault CLI environment profile
+  ansible.builtin.copy:
+    dest: "{{ vault_cli_env_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      export VAULT_ADDR=https://127.0.0.1:{{ vault_api_port }}
+      export VAULT_CACERT={{ vault_tls_dir }}/vault-ca.pem
+
+- name: Reload systemd after Vault service override changes
+  ansible.builtin.systemd_service:
+    daemon_reload: true

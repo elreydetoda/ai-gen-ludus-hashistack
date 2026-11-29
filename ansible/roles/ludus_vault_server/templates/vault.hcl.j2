@@ -1,0 +1,43 @@
+ui            = {{ "true" if vault_ui_enabled | bool else "false" }}
+cluster_name  = "{{ vault_cluster_name }}"
+disable_mlock = true
+api_addr      = "https://{{ ansible_host | default(ansible_default_ipv4.address) }}:{{ vault_api_port }}"
+cluster_addr  = "https://{{ ansible_host | default(ansible_default_ipv4.address) }}:{{ vault_cluster_port }}"
+log_level     = "info"
+log_format    = "json"
+
+storage "raft" {
+  path    = "{{ vault_data_dir }}"
+  node_id = "{{ inventory_hostname }}"
+{% for host in groups["vault_servers"] %}
+{% if host != inventory_hostname %}
+  retry_join {
+    leader_api_addr     = "https://{{ hostvars[host].ansible_host | default(hostvars[host].ansible_default_ipv4.address) }}:{{ vault_api_port }}"
+    leader_ca_cert_file = "{{ vault_tls_dir }}/vault-ca.pem"
+  }
+{% endif %}
+{% endfor %}
+}
+
+listener "tcp" {
+  address                            = "0.0.0.0:{{ vault_api_port }}"
+  cluster_address                    = "0.0.0.0:{{ vault_cluster_port }}"
+  tls_disable                        = 0
+  tls_cert_file                      = "{{ vault_tls_dir }}/vault-agent.pem"
+  tls_key_file                       = "{{ vault_tls_dir }}/vault-agent-key.pem"
+  tls_min_version                    = "{{ vault_tls_min_version }}"
+  # Vault authenticates API clients with ACL tokens and configured auth methods.
+  # Client certificates are not requested or required, so independently managed
+  # applications can use HTTPS without receiving a certificate from this CA.
+  tls_require_and_verify_client_cert = false
+  redact_addresses                   = "true"
+  redact_cluster_name                = "true"
+  # Nomad clients fingerprint /sys/seal-status and require a non-empty
+  # attr.vault.version before scheduling any task with a vault block.
+  redact_version                     = "false"
+}
+
+telemetry {
+  disable_hostname           = true
+  prometheus_retention_time  = "24h"
+}

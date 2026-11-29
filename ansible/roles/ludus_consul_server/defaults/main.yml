@@ -1,0 +1,45 @@
+consul_datacenter: dc1
+consul_domain: consul
+consul_version: "1.22.5-1"
+consul_log_level: INFO
+consul_ui_enabled: true
+consul_user: consul
+consul_group: consul
+consul_data_dir: /opt/consul
+consul_config_dir: /etc/consul.d
+consul_tls_dir: /etc/consul.d/tls
+consul_token_dir: /etc/consul.d/tokens
+consul_cli_env_path: /etc/profile.d/consul.sh
+consul_local_artifacts_dir: /tmp/ludus-consul-pki
+consul_bootstrap_work_dir: /tmp/ludus-consul-bootstrap
+consul_gossip_key_file: "{{ consul_local_artifacts_dir }}/gossip.key"
+consul_ca_common_name: consul-ca
+consul_ca_key_file: "{{ consul_local_artifacts_dir }}/consul-ca-key.pem"
+consul_ca_cert_file: "{{ consul_local_artifacts_dir }}/consul-ca.pem"
+consul_tls_server_name: "server.{{ consul_datacenter }}.{{ consul_domain }}"
+consul_bootstrap_token_path: "{{ consul_token_dir }}/bootstrap-management.token"
+consul_observer_token_path: "{{ consul_token_dir }}/observer.token"
+consul_agent_token_config_path: "{{ consul_config_dir }}/acl-tokens.hcl"
+consul_agent_token_reference_path: "{{ consul_token_dir }}/agent.token"
+consul_apt_dependencies:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - dnsutils
+  - gpg
+  - jq
+  - lsb-release
+  - openssl
+  - software-properties-common
+  - unzip
+consul_runtime_packages: []
+consul_bootstrap_wait_retries: 30
+consul_bootstrap_wait_delay: 10
+consul_enable_sample_data: true
+consul_prometheus_retention_time: 24h
+consul_tls_min_version: TLSv1_2
+consul_autopilot_cleanup_dead_servers: true
+consul_autopilot_last_contact_threshold: 500ms
+consul_autopilot_max_trailing_logs: 250
+consul_autopilot_server_stabilization_time: 10s
+consul_autopilot_min_quorum: 3

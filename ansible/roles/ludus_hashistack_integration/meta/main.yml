@@ -1,0 +1,12 @@
+galaxy_info:
+  author: codex
+  role_name: ludus_hashistack_integration
+  namespace: codex
+  description: Cross-service Nomad, Consul, and Vault integration for the Ludus HashiStack lab
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+dependencies: []

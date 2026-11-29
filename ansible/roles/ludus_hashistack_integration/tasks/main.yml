@@ -1,0 +1,1210 @@
+- name: Validate HashiStack inventory groups
+  ansible.builtin.assert:
+    that:
+      - groups["consul_servers"] is defined
+      - groups["vault_servers"] is defined
+      - groups["nomad_servers"] is defined
+      - groups["nomad_clients"] is defined
+      - groups["nomad_bootstrap"] is defined
+      - groups["vault_bootstrap"] is defined
+      - groups["consul_servers"] | length == 3
+      - groups["vault_servers"] | length == 3
+      - groups["nomad_servers"] | length == 3
+      - groups["nomad_clients"] | length == 2
+      - groups["nomad_bootstrap"] | length == 1
+      - groups["vault_bootstrap"] | length == 1
+    fail_msg: Expected 3 Consul servers, 3 Vault servers, 3 Nomad servers, exactly 2 Nomad clients, and single bootstrap nodes for Vault and Nomad.
+
+- name: Derive Nomad agent host groups for integration
+  ansible.builtin.set_fact:
+    hashistack_nomad_server_hosts: "{{ groups['nomad_servers'] | sort }}"
+    hashistack_nomad_client_hosts: "{{ groups['nomad_clients'] | sort }}"
+    hashistack_nomad_agent_hosts: "{{ ((groups['nomad_servers'] | sort) + (groups['nomad_clients'] | sort)) | unique }}"
+    hashistack_nomad_cli1_hosts: "{{ groups['nomad_clients'] | select('match', '.*-nomad-cli1$') | list }}"
+    hashistack_nomad_cli2_hosts: "{{ groups['nomad_clients'] | select('match', '.*-nomad-cli2$') | list }}"
+
+- name: Validate the two dedicated HashiStack client targets
+  ansible.builtin.assert:
+    that:
+      - hashistack_nomad_cli1_hosts | length == 1
+      - hashistack_nomad_cli2_hosts | length == 1
+      - >-
+        (hashistack_sample_workloads |
+        selectattr('job_name', 'equalto', 'hashistack-api') |
+        map(attribute='target_client_suffix') | list) == ['nomad-cli1']
+      - >-
+        (hashistack_sample_workloads |
+        selectattr('job_name', 'equalto', 'hashistack-payments') |
+        map(attribute='target_client_suffix') | list) == ['nomad-cli2']
+      - >-
+        (hashistack_sample_workloads |
+        selectattr('job_name', 'equalto', 'hashistack-ops') |
+        map(attribute='target_client_suffix') | list) == ['nomad-cli2']
+    fail_msg: >-
+      Expected one Nomad client ending in -nomad-cli1, one ending in
+      -nomad-cli2, and exactly one committed target setting for each
+      api/payments/ops workload.
+
+- name: Validate workload-identity Consul catalog registrations
+  ansible.builtin.assert:
+    that:
+      - hashistack_workload_identity_consul_services | length == 3
+      - >-
+        (hashistack_workload_identity_consul_services |
+        map(attribute='job_name') | list | unique | length) == 3
+      - >-
+        (hashistack_workload_identity_consul_services |
+        map(attribute='service_name') | list | sort) ==
+        ['workload-identity-consumer', 'workload-identity-consumer-all',
+        'workload-identity-service']
+      - >-
+        (hashistack_workload_identity_consul_services |
+        selectattr('job_name', 'equalto', 'workload-identity-service') |
+        map(attribute='target_client_suffix') | list) == ['nomad-cli1']
+      - >-
+        (hashistack_workload_identity_consul_services |
+        rejectattr('job_name', 'equalto', 'workload-identity-service') |
+        map(attribute='target_client_suffix') | list | unique) == ['nomad-cli2']
+    fail_msg: >-
+      Expected one unique Consul catalog registration for each workload-identity
+      job, with the service on nomad-cli1 and both consumers on nomad-cli2.
+
+- name: Build the HashiStack workload target map
+  ansible.builtin.set_fact:
+    hashistack_workload_target_nodes:
+      nomad-cli1: "{{ hashistack_nomad_cli1_hosts | first }}"
+      nomad-cli2: "{{ hashistack_nomad_cli2_hosts | first }}"
+
+- name: Check required controller-side PKI artifacts
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+  delegate_to: localhost
+  loop:
+    - { name: "Nomad CA", path: "{{ hashistack_nomad_controller_ca_path }}" }
+    - { name: "Vault CA", path: "{{ hashistack_vault_controller_ca_path }}" }
+  loop_control:
+    label: "{{ item.name }}"
+  register: hashistack_controller_artifacts
+
+- name: Fail when required controller-side PKI artifacts are missing
+  ansible.builtin.fail:
+    msg: >-
+      Missing required controller-side PKI artifacts:
+      {{ hashistack_controller_artifacts.results | selectattr('stat.exists', 'equalto', false) | map(attribute='item.name') | join(', ') }}
+  when: (hashistack_controller_artifacts.results | selectattr('stat.exists', 'equalto', false) | list | length) > 0
+
+- name: Derive the shared Vault API address for Nomad integration
+  ansible.builtin.set_fact:
+    hashistack_vault_api_address: >-
+      https://{{ hostvars[groups['vault_bootstrap'][0]].ansible_host | default(hostvars[groups['vault_bootstrap'][0]].ansible_default_ipv4.address) }}:{{ vault_api_port }}
+
+- name: Install Vault CA certificate on all Nomad agents
+  ansible.builtin.copy:
+    src: "{{ hashistack_vault_controller_ca_path }}"
+    dest: "{{ nomad_vault_ca_file }}"
+    owner: "{{ nomad_user }}"
+    group: "{{ nomad_group }}"
+    mode: "0644"
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_agent_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Remove obsolete Vault mTLS client credentials from Nomad agents
+  ansible.builtin.file:
+    path: "{{ item.1 }}"
+    state: absent
+  delegate_to: "{{ item.0 }}"
+  loop: >-
+    {{ hashistack_nomad_agent_hosts |
+    product([
+      '/etc/nomad.d/tls/vault-client.pem',
+      '/etc/nomad.d/tls/vault-client-key.pem'
+    ]) | list }}
+  loop_control:
+    label: "{{ item.0 }}:{{ item.1 }}"
+
+- name: Render Vault-integrated Nomad server configuration
+  ansible.builtin.template:
+    src: nomad.hcl.j2
+    dest: "{{ nomad_config_dir }}/nomad.hcl"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+  vars:
+    target_nomad_host: "{{ item }}"
+    nomad_agent_mode: server
+    nomad_vault_address: "{{ hashistack_vault_api_address }}"
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_server_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Restart Nomad on each server after Vault integration is rendered
+  ansible.builtin.systemd_service:
+    name: nomad
+    enabled: true
+    state: restarted
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_server_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+  throttle: 1
+
+- name: Wait for the Nomad API listener to return on each server
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 4646
+    delay: 1
+    timeout: 30
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_server_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+  throttle: 1
+
+- name: Render Vault-integrated Nomad client configuration
+  ansible.builtin.template:
+    src: nomad.hcl.j2
+    dest: "{{ nomad_config_dir }}/nomad.hcl"
+    owner: root
+    group: "{{ nomad_group }}"
+    mode: "0640"
+  vars:
+    target_nomad_host: "{{ item }}"
+    nomad_agent_mode: client
+    nomad_vault_address: "{{ hashistack_vault_api_address }}"
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_client_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Restart Nomad on each client after Vault integration is rendered
+  ansible.builtin.systemd_service:
+    name: nomad
+    enabled: true
+    state: restarted
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_client_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+  throttle: 1
+
+- name: Wait for the Nomad API listener to return on each client
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 4646
+    delay: 1
+    timeout: 30
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_client_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+  throttle: 1
+
+- name: Validate TLS Vault fingerprint data from each Nomad client
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl --silent --show-error --fail \
+      --cacert "{{ nomad_vault_ca_file }}" \
+      "{{ hashistack_vault_api_address }}/v1/sys/seal-status" |
+      jq -e '.sealed == false and ((.version // "") | length > 0)' >/dev/null
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ item }}"
+  loop: "{{ hashistack_nomad_client_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+  register: hashistack_client_vault_status
+  retries: 12
+  delay: 5
+  until: hashistack_client_vault_status.rc == 0
+  changed_when: false
+
+- name: Wait for all Nomad nodes to report ready
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nomad node status -json | jq -e '
+      [ .[] | select(.Status == "ready" and .SchedulingEligibility == "eligible") ] as $ready
+      | ($ready | length) == {{ hashistack_nomad_client_hosts | length }}
+      and (($ready | map(.Name) | sort) == {{ hashistack_nomad_client_hosts | to_json }})
+    ' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_nomad_ready
+  retries: 30
+  delay: 10
+  until: hashistack_nomad_ready.rc == 0
+  changed_when: false
+
+- name: Wait for each Nomad client to advertise its Vault fingerprint
+  ansible.builtin.shell: |
+    set -euo pipefail
+    node_id="$(nomad node status -json | jq -er '.[] | select(.Name == "{{ item }}") | .ID')"
+    nomad operator api "/v1/node/${node_id}" |
+      jq -e '
+        .Attributes["vault.accessible"] == "true" and
+        ((.Attributes["vault.version"] // "") | length > 0)' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  loop: "{{ hashistack_nomad_client_hosts }}"
+  loop_control:
+    label: "{{ item }}"
+  register: hashistack_client_vault_fingerprint
+  retries: 12
+  delay: 5
+  until: hashistack_client_vault_fingerprint.rc == 0
+  changed_when: false
+
+- name: Create the Consul workload-identity working directory
+  ansible.builtin.file:
+    path: "{{ hashistack_consul_work_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+
+- name: Render the Consul JWT auth method for Nomad workloads
+  ansible.builtin.template:
+    src: consul-auth-method-nomad.json.j2
+    dest: "{{ hashistack_consul_auth_config_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+
+- name: Render the read-only Consul task policy
+  ansible.builtin.template:
+    src: consul-task-policy.hcl.j2
+    dest: "{{ hashistack_consul_task_policy_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+
+- name: Create or update the Consul JWT auth method
+  ansible.builtin.shell: |
+    set -euo pipefail
+    api="https://{{ consul_tls_server_name }}:8501/v1"
+    common=(
+      --silent --show-error --fail-with-body
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem"
+      --cert "{{ consul_tls_dir }}/consul-cli.pem"
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem"
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1"
+      -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}"
+    )
+    if curl "${common[@]}" "${api}/acl/auth-method/{{ nomad_consul_workload_auth_method }}" >/dev/null 2>&1; then
+      endpoint="${api}/acl/auth-method/{{ nomad_consul_workload_auth_method }}"
+    else
+      endpoint="${api}/acl/auth-method"
+    fi
+    curl "${common[@]}" --request PUT \
+      -H 'Content-Type: application/json' \
+      --data-binary "@{{ hashistack_consul_auth_config_path }}" \
+      "$endpoint"
+  args:
+    executable: /bin/bash
+  environment:
+    CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  register: hashistack_consul_auth_apply
+  changed_when: hashistack_consul_auth_apply.rc == 0
+  failed_when: false
+  no_log: true
+
+- name: Fail with sanitized Consul JWT auth-method diagnostics
+  ansible.builtin.fail:
+    msg: |
+      Consul rejected the Nomad workload JWT auth method.
+
+      stdout:
+      {{ hashistack_consul_auth_apply.stdout | default('') |
+         regex_replace('(?i)(secretid|secret_id|token)[=: ]+[^ ,}\n]+', '\\1=[REDACTED]') }}
+
+      stderr:
+      {{ hashistack_consul_auth_apply.stderr | default('') |
+         regex_replace('(?i)(secretid|secret_id|token)[=: ]+[^ ,}\n]+', '\\1=[REDACTED]') }}
+  when: hashistack_consul_auth_apply.rc != 0
+
+- name: Create or update the read-only Consul task policy
+  ansible.builtin.shell: |
+    set -euo pipefail
+    api="https://{{ consul_tls_server_name }}:8501/v1"
+    common=(
+      --silent --show-error --fail
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem"
+      --cert "{{ consul_tls_dir }}/consul-cli.pem"
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem"
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1"
+      -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}"
+    )
+    existing="$(curl "${common[@]}" "${api}/acl/policy/name/{{ nomad_consul_task_policy_name }}" 2>/dev/null || true)"
+    policy_id="$(printf '%s' "$existing" | jq -r '.ID // empty')"
+    if [ -n "$policy_id" ]; then
+      endpoint="${api}/acl/policy/${policy_id}"
+    else
+      endpoint="${api}/acl/policy"
+    fi
+    jq -n \
+      --arg name "{{ nomad_consul_task_policy_name }}" \
+      --arg description 'Read-only catalog access for Nomad task identities' \
+      --rawfile rules "{{ hashistack_consul_task_policy_path }}" \
+      '{Name:$name,Description:$description,Rules:$rules}' |
+      curl "${common[@]}" --request PUT \
+        -H 'Content-Type: application/json' --data-binary @- "$endpoint" >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  changed_when: true
+  no_log: true
+
+- name: Create or update the Consul role for Nomad task identities
+  ansible.builtin.shell: |
+    set -euo pipefail
+    api="https://{{ consul_tls_server_name }}:8501/v1"
+    common=(
+      --silent --show-error --fail
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem"
+      --cert "{{ consul_tls_dir }}/consul-cli.pem"
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem"
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1"
+      -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}"
+    )
+    policy="$(curl "${common[@]}" "${api}/acl/policy/name/{{ nomad_consul_task_policy_name }}")"
+    policy_id="$(printf '%s' "$policy" | jq -er '.ID')"
+    existing="$(curl "${common[@]}" "${api}/acl/role/name/{{ nomad_consul_task_role_name }}" 2>/dev/null || true)"
+    role_id="$(printf '%s' "$existing" | jq -r '.ID // empty')"
+    if [ -n "$role_id" ]; then
+      endpoint="${api}/acl/role/${role_id}"
+    else
+      endpoint="${api}/acl/role"
+    fi
+    jq -n \
+      --arg name "{{ nomad_consul_task_role_name }}" \
+      --arg description 'Read-only role for Nomad task workload identities' \
+      --arg policy_id "$policy_id" \
+      '{Name:$name,Description:$description,Policies:[{ID:$policy_id}]}' |
+      curl "${common[@]}" --request PUT \
+        -H 'Content-Type: application/json' --data-binary @- "$endpoint" >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  changed_when: true
+  no_log: true
+
+- name: Create or update the Consul binding rules for Nomad workloads
+  ansible.builtin.shell: |
+    set -euo pipefail
+    api="https://{{ consul_tls_server_name }}:8501/v1"
+    common=(
+      --silent --show-error --fail
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem"
+      --cert "{{ consul_tls_dir }}/consul-cli.pem"
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem"
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1"
+      -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}"
+    )
+    rules="$(curl "${common[@]}" "${api}/acl/binding-rules")"
+
+    apply_rule() {
+      local bind_type="$1" bind_name="$2" selector="$3"
+      local matches rule_id endpoint
+      matches="$(printf '%s' "$rules" | jq \
+        --arg method "{{ nomad_consul_workload_auth_method }}" \
+        --arg type "$bind_type" \
+        '[.[] | select(.AuthMethod == $method and .BindType == $type)]')"
+      if [ "$(printf '%s' "$matches" | jq 'length')" -gt 1 ]; then
+        echo "duplicate ${bind_type} binding rules for {{ nomad_consul_workload_auth_method }}" >&2
+        return 1
+      fi
+      rule_id="$(printf '%s' "$matches" | jq -r '.[0].ID // empty')"
+      if [ -n "$rule_id" ]; then
+        endpoint="${api}/acl/binding-rule/${rule_id}"
+      else
+        endpoint="${api}/acl/binding-rule"
+      fi
+      jq -n \
+        --arg method "{{ nomad_consul_workload_auth_method }}" \
+        --arg type "$bind_type" \
+        --arg name "$bind_name" \
+        --arg selector "$selector" \
+        '{AuthMethod:$method,BindType:$type,BindName:$name,Selector:$selector}' |
+        curl "${common[@]}" --request PUT \
+          -H 'Content-Type: application/json' --data-binary @- "$endpoint" >/dev/null
+    }
+
+    apply_rule service '${value.nomad_service}' '"nomad_service" in value'
+    apply_rule role '{{ nomad_consul_task_role_name }}' '"nomad_service" not in value'
+  args:
+    executable: /bin/bash
+  environment:
+    CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  changed_when: true
+  no_log: true
+
+- name: Validate the Consul workload-identity trust configuration
+  ansible.builtin.shell: |
+    set -euo pipefail
+    api="https://{{ consul_tls_server_name }}:8501/v1"
+    common=(
+      --silent --show-error --fail
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem"
+      --cert "{{ consul_tls_dir }}/consul-cli.pem"
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem"
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1"
+      -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}"
+    )
+    curl "${common[@]}" "${api}/acl/auth-method/{{ nomad_consul_workload_auth_method }}" |
+      jq -e '
+        .Type == "jwt" and
+        .TokenLocality == "local" and
+        (.MaxTokenTTL == "0s" or .MaxTokenTTL == 0 or .MaxTokenTTL == null) and
+        .Config.BoundAudiences == ["{{ nomad_consul_workload_audience }}"] and
+        (.Config.JWKSCACert | contains("BEGIN CERTIFICATE"))' >/dev/null
+    curl "${common[@]}" "${api}/acl/binding-rules" |
+      jq -e '
+        [.[] | select(.AuthMethod == "{{ nomad_consul_workload_auth_method }}")] as $rules |
+        ($rules | length) == 2 and
+        ([$rules[] | select(.BindType == "service" and .BindName == "${value.nomad_service}")] | length) == 1 and
+        ([$rules[] | select(.BindType == "role" and .BindName == "{{ nomad_consul_task_role_name }}")] | length) == 1' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  changed_when: false
+
+- name: Create the integrated workload-identity jobspec directory
+  ansible.builtin.file:
+    path: "{{ hashistack_workload_identity_consul_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: nomad_deploy_workload_identity_demo | bool
+
+- name: Render Consul-integrated workload-identity jobs
+  ansible.builtin.template:
+    src: workload-identity-consul.nomad.hcl.j2
+    dest: >-
+      {{ hashistack_workload_identity_consul_dir }}/{{ item.job_name }}.nomad
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    workload_identity_service: "{{ item }}"
+    workload_identity_target_node: >-
+      {{ hashistack_workload_target_nodes[item.target_client_suffix] }}
+  loop: "{{ hashistack_workload_identity_consul_services }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  when: nomad_deploy_workload_identity_demo | bool
+
+- name: Update workload-identity jobs with Consul catalog registrations
+  ansible.builtin.command:
+    argv:
+      - nomad
+      - job
+      - run
+      - -detach
+      - "{{ hashistack_workload_identity_consul_dir }}/{{ item.job_name }}.nomad"
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_workload_identity_consul_submit
+  changed_when: "'Evaluation ID' in hashistack_workload_identity_consul_submit.stdout"
+  loop: "{{ hashistack_workload_identity_consul_services }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  no_log: true
+  when: nomad_deploy_workload_identity_demo | bool
+
+- name: Wait for Consul-integrated workload-identity allocations
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nomad job allocs -json "{{ item.job_name }}" |
+      jq -e '
+        [.[] | select(
+          .ClientStatus == "running" and
+          .DesiredStatus == "run" and
+          .NodeName == "{{ hashistack_workload_target_nodes[item.target_client_suffix] }}"
+        )] | length == 1' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_workload_identity_consul_allocations
+  retries: 30
+  delay: 10
+  until: hashistack_workload_identity_consul_allocations.rc == 0
+  changed_when: false
+  loop: "{{ hashistack_workload_identity_consul_services }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  when: nomad_deploy_workload_identity_demo | bool
+
+- name: Validate workload-identity service instances in the Consul catalog
+  ansible.builtin.shell: |
+    set -euo pipefail
+    token="$(cat {{ consul_bootstrap_token_path }})"
+    common=(
+      --silent --show-error --fail
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem"
+      --cert "{{ consul_tls_dir }}/consul-cli.pem"
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem"
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1"
+      -H "X-Consul-Token: ${token}"
+    )
+    curl "${common[@]}" \
+      "https://{{ consul_tls_server_name }}:8501/v1/catalog/services" |
+      jq -e '
+        .["{{ item.service_name }}"] as $tags |
+        $tags != null and
+        ($tags | sort) ==
+          (["catalog-only", "identity:{{ item.identity_name }}", "nomad",
+            "pool:{{ item.node_pool }}", "workload-identity"] | sort)' >/dev/null
+    curl "${common[@]}" \
+      "https://{{ consul_tls_server_name }}:8501/v1/catalog/service/{{ item.service_name }}" |
+      jq -e '
+        length == 1 and
+        .[0].ServiceName == "{{ item.service_name }}" and
+        (.[0].ServicePort // 0) == 0 and
+        .[0].Node == "{{ hashistack_workload_target_nodes[item.target_client_suffix] }}" and
+        ((.[0].ServiceTags // []) | sort) ==
+          (["catalog-only", "identity:{{ item.identity_name }}", "nomad",
+            "pool:{{ item.node_pool }}", "workload-identity"] | sort)' >/dev/null
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  register: hashistack_workload_identity_consul_catalog
+  retries: 30
+  delay: 10
+  until: hashistack_workload_identity_consul_catalog.rc == 0
+  changed_when: false
+  loop: "{{ hashistack_workload_identity_consul_services }}"
+  loop_control:
+    label: "{{ item.service_name }}"
+  when: nomad_deploy_workload_identity_demo | bool
+
+- name: Create the Vault integration working directory
+  ansible.builtin.file:
+    path: "{{ hashistack_vault_work_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+
+- name: Render the Vault JWT auth method config
+  ansible.builtin.template:
+    src: vault-auth-method-jwt-nomad.json.j2
+    dest: "{{ hashistack_vault_auth_config_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+
+- name: Check whether the Vault JWT auth method already exists
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault auth list -format=json | jq -e 'has("{{ nomad_vault_jwt_auth_backend_path }}/")' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: hashistack_vault_auth_exists
+  changed_when: false
+  failed_when: false
+
+- name: Enable the Vault JWT auth method for Nomad
+  ansible.builtin.command:
+    argv:
+      - vault
+      - auth
+      - enable
+      - -path={{ nomad_vault_jwt_auth_backend_path }}
+      - jwt
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  when: hashistack_vault_auth_exists.rc != 0
+
+- name: Configure the Vault JWT auth method for Nomad
+  ansible.builtin.command:
+    argv:
+      - vault
+      - write
+      - auth/{{ nomad_vault_jwt_auth_backend_path }}/config
+      - "@{{ hashistack_vault_auth_config_path }}"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  changed_when: true
+
+- name: Render the Vault policies for the sample workloads
+  ansible.builtin.template:
+    src: vault-policy-nomad-workloads.hcl.j2
+    dest: "{{ hashistack_vault_work_dir }}/policy-{{ item.vault_policy_name }}.hcl"
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    workload: "{{ item }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.vault_policy_name }}"
+
+- name: Write the Vault policies for the sample workloads
+  ansible.builtin.command:
+    argv:
+      - vault
+      - policy
+      - write
+      - "{{ item.vault_policy_name }}"
+      - "{{ hashistack_vault_work_dir }}/policy-{{ item.vault_policy_name }}.hcl"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  changed_when: true
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.vault_policy_name }}"
+
+- name: Render the Vault JWT role configs for the sample workloads
+  ansible.builtin.template:
+    src: vault-role-nomad-workloads.json.j2
+    dest: "{{ hashistack_vault_work_dir }}/role-{{ item.vault_role_name }}.json"
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    workload: "{{ item }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.vault_role_name }}"
+
+- name: Configure the Vault JWT roles for the sample workloads
+  ansible.builtin.command:
+    argv:
+      - vault
+      - write
+      - auth/{{ nomad_vault_jwt_auth_backend_path }}/role/{{ item.vault_role_name }}
+      - "@{{ hashistack_vault_work_dir }}/role-{{ item.vault_role_name }}.json"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  changed_when: true
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.vault_role_name }}"
+
+- name: Ensure the Vault sample KV engine exists for the Nomad demo
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if vault secrets list -format=json | jq -e 'has("{{ vault_sample_mount_path }}/")' >/dev/null 2>&1; then
+      exit 0
+    fi
+    vault secrets enable -path={{ vault_sample_mount_path }} kv-v2
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  when: hashistack_seed_sample_data | bool
+
+- name: Seed the shared Vault secret used by the sample workloads
+  ansible.builtin.command:
+    argv:
+      - vault
+      - kv
+      - put
+      - "{{ vault_sample_mount_path }}/{{ hashistack_shared_secret_path }}"
+      - "message={{ hashistack_shared_secret_message }}"
+      - "scope=shared"
+      - "owner=hashistack-lab"
+      - "source=vault"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  when: hashistack_seed_sample_data | bool
+
+- name: Validate the shared Vault secret used by the sample workloads
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault kv get -format=json {{ vault_sample_mount_path }}/{{ hashistack_shared_secret_path }} | jq -e '.data.data.message == "{{ hashistack_shared_secret_message }}"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  register: hashistack_vault_secret_validation
+  retries: 20
+  delay: 5
+  until: hashistack_vault_secret_validation.rc == 0
+  changed_when: false
+  when: hashistack_seed_sample_data | bool
+
+- name: Seed job-scoped Vault secrets for the sample workloads
+  ansible.builtin.command:
+    argv:
+      - vault
+      - kv
+      - put
+      - "{{ vault_sample_mount_path }}/{{ item.job_secret_path }}"
+      - "message={{ item.job_secret_message }}"
+      - "scope=job"
+      - "service={{ item.service_name }}"
+      - "source=vault"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  when: hashistack_seed_sample_data | bool
+
+- name: Validate job-scoped Vault secrets for the sample workloads
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault kv get -format=json {{ vault_sample_mount_path }}/{{ item.job_secret_path }} | jq -e '.data.data.message == "{{ item.job_secret_message }}"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  register: hashistack_job_secret_validation
+  retries: 20
+  delay: 5
+  until: hashistack_job_secret_validation.rc == 0
+  changed_when: false
+  when: hashistack_seed_sample_data | bool
+
+- name: Seed task-scoped Vault secrets for the sample workloads
+  ansible.builtin.command:
+    argv:
+      - vault
+      - kv
+      - put
+      - "{{ vault_sample_mount_path }}/{{ item.task_secret_path }}"
+      - "message={{ item.task_secret_message }}"
+      - "scope=task"
+      - "task={{ item.task_name }}"
+      - "source=vault"
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.task_name }}"
+  when: hashistack_seed_sample_data | bool
+
+- name: Validate task-scoped Vault secrets for the sample workloads
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault kv get -format=json {{ vault_sample_mount_path }}/{{ item.task_secret_path }} | jq -e '.data.data.message == "{{ item.task_secret_message }}"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.task_name }}"
+  register: hashistack_task_secret_validation
+  retries: 20
+  delay: 5
+  until: hashistack_task_secret_validation.rc == 0
+  changed_when: false
+  when: hashistack_seed_sample_data | bool
+
+- name: Derive managed sample workload metadata
+  ansible.builtin.set_fact:
+    hashistack_managed_workload_names: "{{ hashistack_sample_workloads | map(attribute='job_name') | list }}"
+    hashistack_legacy_nomad_jobs: "{{ hashistack_sample_workloads | map(attribute='job_name') | list }}"
+
+- name: Render the Nomad sample workload files
+  ansible.builtin.template:
+    src: hashistack-demo.nomad.hcl.j2
+    dest: "{{ nomad_config_dir }}/{{ item.job_name }}.nomad"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    workload: "{{ item }}"
+    workload_target_node: "{{ hashistack_workload_target_nodes[item.target_client_suffix] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Ensure sample workloads are absent when workload deployment is disabled
+  ansible.builtin.command: nomad job stop -purge {{ item }}
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_nomad_demo_disabled_stop
+  changed_when: hashistack_nomad_demo_disabled_stop.rc == 0
+  failed_when: false
+  loop: "{{ hashistack_legacy_nomad_jobs }}"
+  loop_control:
+    label: "{{ item }}"
+  when:
+    - not (hashistack_deploy_sample_workloads | bool)
+
+- name: Remove any existing sample workload jobs before resubmission
+  ansible.builtin.command: nomad job stop -purge {{ item }}
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_nomad_demo_stop
+  changed_when: hashistack_nomad_demo_stop.rc == 0
+  failed_when: false
+  loop: "{{ hashistack_legacy_nomad_jobs }}"
+  loop_control:
+    label: "{{ item }}"
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Submit the Nomad sample workload jobs
+  ansible.builtin.command: nomad job run -detach {{ nomad_config_dir }}/{{ item.job_name }}.nomad
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_nomad_demo_run
+  changed_when: "'Evaluation ID' in hashistack_nomad_demo_run.stdout"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Wait for the Nomad sample workload allocations to reach running state
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if nomad job allocs -json {{ item.job_name }} | jq -e '
+      [.[] | select(.DesiredStatus == "run")] as $active |
+      ($active | length) == 1 and
+      $active[0].ClientStatus == "running" and
+      $active[0].NodeName == "{{ hashistack_workload_target_nodes[item.target_client_suffix] }}"' >/dev/null; then
+      exit 0
+    fi
+    echo "job status for {{ item.job_name }}" >&2
+    nomad job status {{ item.job_name }} >&2 || true
+    echo "job allocations for {{ item.job_name }}" >&2
+    nomad job allocs {{ item.job_name }} >&2 || true
+    latest_alloc_id="$(nomad job allocs -json {{ item.job_name }} | jq -r 'sort_by(.ModifyTime) | last // empty | .ID // empty')"
+    failed_alloc_id="$(nomad job allocs -json {{ item.job_name }} | jq -r '[.[] | select(.ClientStatus == "failed")] | sort_by(.ModifyTime) | last // empty | .ID // empty')"
+    if [ -n "${latest_alloc_id}" ]; then
+      echo "latest allocation status for {{ item.job_name }} (${latest_alloc_id})" >&2
+      nomad alloc status "${latest_alloc_id}" >&2 || true
+      echo "latest allocation stdout for {{ item.job_name }} (${latest_alloc_id})" >&2
+      nomad alloc logs "${latest_alloc_id}" {{ item.task_name }} >&2 || true
+      echo "latest allocation stderr for {{ item.job_name }} (${latest_alloc_id})" >&2
+      nomad alloc logs -stderr "${latest_alloc_id}" {{ item.task_name }} >&2 || true
+    fi
+    if [ -n "${failed_alloc_id}" ]; then
+      echo "latest failed allocation status for {{ item.job_name }} (${failed_alloc_id})" >&2
+      nomad alloc status "${failed_alloc_id}" >&2 || true
+      echo "latest failed allocation stdout for {{ item.job_name }} (${failed_alloc_id})" >&2
+      nomad alloc logs "${failed_alloc_id}" {{ item.task_name }} >&2 || true
+      echo "latest failed allocation stderr for {{ item.job_name }} (${failed_alloc_id})" >&2
+      nomad alloc logs -stderr "${failed_alloc_id}" {{ item.task_name }} >&2 || true
+    fi
+    echo "node status for placement diagnostics" >&2
+    nomad node status -verbose >&2 || true
+    echo "recent nomad journal entries mentioning vault" >&2
+    journalctl -u nomad --no-pager -n 200 | grep -i vault >&2 || true
+    exit 1
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  register: hashistack_nomad_demo_allocs
+  retries: 30
+  delay: 10
+  until: hashistack_nomad_demo_allocs.rc == 0
+  changed_when: false
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Validate the sample workloads are healthy in Consul
+  ansible.builtin.shell: |
+    set -euo pipefail
+    token="$(cat {{ consul_bootstrap_token_path }})"
+    response="$(curl --silent --show-error --fail --cacert {{ consul_tls_dir }}/consul-ca.pem --cert {{ consul_tls_dir }}/consul-cli.pem --key {{ consul_tls_dir }}/consul-cli-key.pem --resolve {{ consul_tls_server_name }}:8501:127.0.0.1 -H "X-Consul-Token: ${token}" "https://{{ consul_tls_server_name }}:8501/v1/health/service/{{ item.service_name }}?passing=true")"
+    printf '%s' "$response" | jq -e 'length == 1 and .[0].Service.Service == "{{ item.service_name }}" and .[0].Service.Port == {{ item.service_port }}' >/dev/null
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  register: hashistack_nomad_demo_logs
+  retries: 30
+  delay: 10
+  until: hashistack_nomad_demo_logs.rc == 0
+  changed_when: false
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.service_name }}"
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Validate the sample workload endpoints serve Vault-backed secrets
+  ansible.builtin.shell: |
+    set -euo pipefail
+    token="$(cat {{ consul_bootstrap_token_path }})"
+    response="$(curl --silent --show-error --fail --cacert {{ consul_tls_dir }}/consul-ca.pem --cert {{ consul_tls_dir }}/consul-cli.pem --key {{ consul_tls_dir }}/consul-cli-key.pem --resolve {{ consul_tls_server_name }}:8501:127.0.0.1 -H "X-Consul-Token: ${token}" "https://{{ consul_tls_server_name }}:8501/v1/health/service/{{ item.service_name }}?passing=true")"
+    address="$(printf '%s' "$response" | jq -r '.[0].Service.Address // empty')"
+    if [ -z "$address" ] || [ "$address" = "null" ]; then
+      address="$(printf '%s' "$response" | jq -r '.[0].Node.Address')"
+    fi
+    port="$(printf '%s' "$response" | jq -r '.[0].Service.Port')"
+    body="$(curl --silent --show-error --fail "http://${address}:${port}/")"
+    printf '%s' "$body" | grep -F "workload={{ item.service_name }}" >/dev/null
+    printf '%s' "$body" | grep -F "target_node={{ hashistack_workload_target_nodes[item.target_client_suffix] }}" >/dev/null
+    printf '%s' "$body" | grep -F "shared_message={{ hashistack_shared_secret_message }}" >/dev/null
+    printf '%s' "$body" | grep -F "job_message={{ item.job_secret_message }}" >/dev/null
+    printf '%s' "$body" | grep -F "task_message={{ item.task_secret_message }}" >/dev/null
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+  register: hashistack_sample_http_validation
+  retries: 30
+  delay: 10
+  until: hashistack_sample_http_validation.rc == 0
+  changed_when: false
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.service_name }}"
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Validate the scoped Vault JWT roles used by HashiStack workloads
+  ansible.builtin.shell: |
+    set -euo pipefail
+    vault read -format=json auth/{{ nomad_vault_jwt_auth_backend_path }}/role/{{ item.vault_role_name }} |
+      jq -e '
+        .data.bound_audiences == ["{{ nomad_vault_default_audience }}"] and
+        .data.bound_claims.nomad_namespace == "default" and
+        .data.bound_claims.nomad_job_id == "{{ item.job_name }}" and
+        .data.bound_claims.nomad_task == "{{ item.task_name }}" and
+        .data.token_policies == ["{{ item.vault_policy_name }}"]' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    VAULT_ADDR: "https://127.0.0.1:{{ vault_api_port }}"
+    VAULT_CACERT: "{{ vault_tls_dir }}/vault-ca.pem"
+    VAULT_TOKEN: "{{ hostvars['localhost'].vault_init_payload.root_token }}"
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.vault_role_name }}"
+  changed_when: false
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Validate HashiStack job identities and placement
+  ansible.builtin.shell: |
+    set -euo pipefail
+    job="$(nomad job inspect -json {{ item.job_name }})"
+    printf '%s' "$job" | jq -e '
+      (.Job // .) as $job |
+      $job.Status == "running" and
+      $job.NodePool == "default" and
+      ([.. | objects | select(.Name? == "vault_default")] | length) == 1 and
+      ([.. | objects | select(.Name? == "consul_default")] | length) == 1 and
+      ([.. | objects | select((.Audience? // []) == ["{{ nomad_consul_workload_audience }}"])] | length) >= 2' >/dev/null
+    nomad job allocs -json {{ item.job_name }} |
+      jq -e '
+        [.[] | select(.DesiredStatus == "run")] as $active |
+        ($active | length) == 1 and
+        $active[0].ClientStatus == "running" and
+        $active[0].NodeName == "{{ hashistack_workload_target_nodes[item.target_client_suffix] }}"' >/dev/null
+  args:
+    executable: /bin/bash
+  environment:
+    NOMAD_ADDR: https://127.0.0.1:4646
+    NOMAD_CACERT: "{{ nomad_tls_dir }}/nomad-ca.pem"
+    NOMAD_CLIENT_CERT: "{{ nomad_tls_dir }}/nomad-cli.pem"
+    NOMAD_CLIENT_KEY: "{{ nomad_tls_dir }}/nomad-cli-key.pem"
+    NOMAD_TLS_SERVER_NAME: "{{ nomad_server_cert_name }}"
+    NOMAD_TOKEN: "{{ hostvars['localhost'].nomad_bootstrap_token }}"
+  loop: "{{ hashistack_sample_workloads }}"
+  loop_control:
+    label: "{{ item.job_name }}"
+  changed_when: false
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Prove Consul issued service-scoped tokens for workload-identity jobs
+  block:
+    - name: Wait for all HashiStack Consul service identities to be issued
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl --silent --show-error --fail \
+          --cacert "{{ consul_tls_dir }}/consul-ca.pem" \
+          --cert "{{ consul_tls_dir }}/consul-cli.pem" \
+          --key "{{ consul_tls_dir }}/consul-cli-key.pem" \
+          --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1" \
+          -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}" \
+          "https://{{ consul_tls_server_name }}:8501/v1/acl/tokens" |
+          jq -e --arg method "{{ nomad_consul_workload_auth_method }}" '
+            [.[] | select(.AuthMethod == $method) |
+              .ServiceIdentities[]?.ServiceName] | unique as $issued |
+            ((["hashistack-api", "hashistack-payments", "hashistack-ops"] -
+              $issued) | length) == 0' >/dev/null
+      args:
+        executable: /bin/bash
+      environment:
+        CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+      delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+      register: hashistack_consul_service_identity_proof
+      retries: 30
+      delay: 10
+      until: hashistack_consul_service_identity_proof.rc == 0
+      changed_when: false
+      no_log: true
+
+  rescue:
+    - name: Capture sanitized Consul service-identity diagnostics
+      ansible.builtin.shell: |
+        set -uo pipefail
+        response="$(curl --silent --show-error --fail \
+          --cacert "{{ consul_tls_dir }}/consul-ca.pem" \
+          --cert "{{ consul_tls_dir }}/consul-cli.pem" \
+          --key "{{ consul_tls_dir }}/consul-cli-key.pem" \
+          --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1" \
+          -H "X-Consul-Token: ${CONSUL_HTTP_TOKEN}" \
+          "https://{{ consul_tls_server_name }}:8501/v1/acl/tokens")"
+        curl_rc=$?
+        if [ "${curl_rc}" -ne 0 ]; then
+          echo "Consul ACL token listing failed with curl exit code ${curl_rc}."
+          exit 0
+        fi
+        printf '%s' "${response}" |
+          jq -c --arg method "{{ nomad_consul_workload_auth_method }}" '
+            ["hashistack-api", "hashistack-payments", "hashistack-ops"] as $expected |
+            [.[] | select(.AuthMethod == $method) |
+              .ServiceIdentities[]?.ServiceName] | unique as $issued |
+            {expected: $expected, missing: ($expected - $issued)}'
+      args:
+        executable: /bin/bash
+      environment:
+        CONSUL_HTTP_TOKEN: "{{ hostvars['localhost'].consul_bootstrap_token }}"
+      delegate_to: "{{ groups['consul_bootstrap'][0] }}"
+      register: hashistack_consul_service_identity_diagnostics
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Fail with sanitized Consul service-identity diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Consul did not expose all expected service-scoped tokens issued from
+          Nomad workload identities. Token IDs and SecretIDs are withheld.
+
+          {{ hashistack_consul_service_identity_diagnostics.stdout | default('No sanitized diagnostic output was available.') }}
+          {{ hashistack_consul_service_identity_diagnostics.stderr | default('') }}
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool
+
+- name: Prove Vault JWT exchanges occurred for every HashiStack task
+  ansible.builtin.shell: |
+    set -euo pipefail
+    count="$(jq -r 'select(.request.path == "auth/{{ nomad_vault_jwt_auth_backend_path }}/login") | .request.path' {{ vault_audit_log_path }} | wc -l)"
+    test "$count" -ge {{ hashistack_sample_workloads | length }}
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ groups['vault_bootstrap'][0] }}"
+  changed_when: false
+  when:
+    - hashistack_seed_sample_data | bool
+    - hashistack_deploy_sample_workloads | bool

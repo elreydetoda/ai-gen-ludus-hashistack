@@ -1,0 +1,128 @@
+- name: Validate and restart Consul after installing the agent token
+  block:
+    - name: Validate Consul configuration after installing the agent token
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - --user
+          - "{{ consul_user }}"
+          - --
+          - consul
+          - validate
+          - "{{ consul_config_dir }}"
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+      changed_when: false
+      no_log: true
+
+    - name: Clear any previous Consul systemd start-limit failure
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - reset-failed
+          - consul
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Capture the current Consul systemd invocation ID
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - consul
+          - --property=InvocationID
+          - --value
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+      register: consul_agent_previous_invocation
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Queue the Consul restart without blocking on systemd readiness
+      ansible.builtin.systemd_service:
+        name: consul
+        enabled: true
+        state: restarted
+        no_block: true
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+
+    - name: Wait for the queued Consul restart to complete
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl is-active --quiet consul
+        current_invocation="$(systemctl show consul --property=InvocationID --value)"
+        test -n "${current_invocation}"
+        test "${current_invocation}" != "${PREVIOUS_CONSUL_INVOCATION}"
+      args:
+        executable: /bin/bash
+      environment:
+        PREVIOUS_CONSUL_INVOCATION: >-
+          {{ consul_agent_previous_invocation.stdout | default('') | trim }}
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+      register: consul_agent_service_active
+      retries: 30
+      delay: 2
+      until: consul_agent_service_active.rc == 0
+      changed_when: false
+      no_log: true
+
+    - name: Wait for the restarted Consul HTTPS API listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8501
+        delay: 1
+        timeout: 60
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+
+  rescue:
+    - name: Capture Consul service status after the token configuration failure
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - status
+          - consul
+          - --no-pager
+          - --full
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+      register: consul_agent_token_restart_status
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Capture recent Consul journal entries after the token configuration failure
+      ansible.builtin.command:
+        argv:
+          - journalctl
+          - -u
+          - consul
+          - --no-pager
+          - -n
+          - "200"
+      delegate_to: "{{ consul_agent_token_config_result.item.item }}"
+      register: consul_agent_token_restart_journal
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Fail with sanitized Consul agent-token configuration diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Consul agent-token validation or restart failed on
+          {{ consul_agent_token_config_result.item.item }}. UUID-shaped values
+          are redacted because they may be ACL token SecretIDs.
+
+          failed task
+          {{ ansible_failed_task.name | default('unknown') }}
+
+          sanitized failure
+          {{ (ansible_failed_result.msg | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}
+          {{ (ansible_failed_result.stdout | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}
+          {{ (ansible_failed_result.stderr | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}
+
+          systemctl status consul --no-pager --full
+          {{ (consul_agent_token_restart_status.stdout | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}
+          {{ (consul_agent_token_restart_status.stderr | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}
+
+          journalctl -u consul --no-pager -n 200
+          {{ (consul_agent_token_restart_journal.stdout | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}
+          {{ (consul_agent_token_restart_journal.stderr | default('')) | regex_replace('(?i)\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '<redacted-uuid>') }}

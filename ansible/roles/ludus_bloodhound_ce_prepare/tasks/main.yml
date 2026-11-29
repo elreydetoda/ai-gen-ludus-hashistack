@@ -1,0 +1,65 @@
+- name: Check whether BloodHound CE has already been rendered
+  ansible.builtin.stat:
+    path: "{{ ludus_bloodhound_ce_install_path }}/docker-compose.yml"
+  register: bloodhound_ce_prepare_compose_file
+
+- name: Check whether the BloodHound CE environment file exists
+  ansible.builtin.stat:
+    path: "{{ ludus_bloodhound_ce_install_path }}/.env"
+  register: bloodhound_ce_prepare_env_file
+
+- name: Read the existing BloodHound CE environment file
+  ansible.builtin.slurp:
+    src: "{{ ludus_bloodhound_ce_install_path }}/.env"
+  register: bloodhound_ce_prepare_env_content
+  when: bloodhound_ce_prepare_env_file.stat.exists | default(false)
+
+- name: Capture the currently running BloodHound CE container images
+  ansible.builtin.command: docker ps --format '{{ "{{.Image}}" }}'
+  register: bloodhound_ce_prepare_running_images
+  changed_when: false
+  when: bloodhound_ce_prepare_compose_file.stat.exists | default(false)
+
+- name: Determine whether the existing BloodHound CE deployment tag differs
+  ansible.builtin.set_fact:
+    bloodhound_ce_prepare_reset_required: >-
+      {{
+        (bloodhound_ce_prepare_compose_file.stat.exists | default(false))
+        and
+        (
+          not (bloodhound_ce_prepare_env_file.stat.exists | default(false))
+          or
+          (
+            (bloodhound_ce_prepare_env_content.content | default('') | b64decode)
+            is not search('(?m)^BLOODHOUND_TAG=' ~ (ludus_bloodhound_tag | regex_escape) ~ '$')
+          )
+          or
+          (
+            (ludus_bloodhound_image_repository ~ ':' ~ ludus_bloodhound_tag)
+            not in (bloodhound_ce_prepare_running_images.stdout_lines | default([]))
+          )
+        )
+      }}
+
+- name: Stop any existing BloodHound CE compose stack before reinstall
+  ansible.builtin.command: docker compose down --remove-orphans
+  args:
+    chdir: "{{ ludus_bloodhound_ce_install_path }}"
+  failed_when: false
+  changed_when: true
+  when: bloodhound_ce_prepare_reset_required | bool
+
+- name: Remove existing Docker volumes on the dedicated BloodHound CE host
+  ansible.builtin.shell: |
+    set -euo pipefail
+    docker volume ls -q | xargs -r docker volume rm
+  args:
+    executable: /bin/bash
+  changed_when: true
+  when: bloodhound_ce_prepare_reset_required | bool
+
+- name: Remove the existing BloodHound CE install path so the upstream role reinstalls it
+  ansible.builtin.file:
+    path: "{{ ludus_bloodhound_ce_install_path }}"
+    state: absent
+  when: bloodhound_ce_prepare_reset_required | bool

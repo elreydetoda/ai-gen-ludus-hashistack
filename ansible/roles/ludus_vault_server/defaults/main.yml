@@ -1,0 +1,36 @@
+vault_cluster_name: ludus-vault
+vault_version: ""
+vault_user: vault
+vault_group: vault
+vault_data_dir: /opt/vault/data
+vault_config_dir: /etc/vault.d
+vault_tls_dir: /etc/vault.d/tls
+vault_log_dir: /var/log/vault
+vault_audit_log_path: "{{ vault_log_dir }}/audit.log"
+vault_cli_env_path: /etc/profile.d/vault.sh
+vault_local_artifacts_dir: /tmp/ludus-vault-pki
+vault_tls_min_version: tls12
+vault_ui_enabled: true
+vault_key_shares: 5
+vault_key_threshold: 3
+vault_enable_file_audit: true
+vault_seed_sample_data: true
+vault_sample_mount_path: lab-secrets
+vault_sample_secret_path: applications/payroll
+vault_sample_policy_name: lab-readonly
+vault_sample_secret_owner: platform-team
+vault_sample_secret_application: payroll
+vault_sample_secret_username: svc-payroll
+vault_sample_secret_password: lab-example-password
+vault_sample_secret_rotation_hint: 24h
+vault_api_port: 8200
+vault_cluster_port: 8201
+vault_status_retries: 30
+vault_status_delay: 10
+vault_expected_peer_count: 3
+vault_init_dir: /root/.vault-lab
+vault_init_file: "{{ vault_init_dir }}/init.json"
+vault_root_token_file: "{{ vault_init_dir }}/root.token"
+vault_readonly_token_file: "{{ vault_init_dir }}/readonly.token"
+vault_peer_unseal_file: "{{ vault_init_dir }}/peer-unseal.json"
+vault_sample_policy_file: "{{ vault_config_dir }}/{{ vault_sample_policy_name }}.hcl"

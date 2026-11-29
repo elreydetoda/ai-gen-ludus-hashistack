@@ -1,0 +1,57 @@
+job "{{ workload_identity_service.job_name }}" {
+  region      = "{{ nomad_region }}"
+  datacenters = ["{{ nomad_datacenter }}"]
+  namespace   = "default"
+  node_pool   = "{{ workload_identity_service.node_pool }}"
+  type        = "service"
+
+  group "service" {
+    count = 1
+
+    constraint {
+      attribute = "${node.unique.name}"
+      operator  = "="
+      value     = "{{ workload_identity_target_node }}"
+    }
+
+    service {
+      name     = "{{ workload_identity_service.service_name }}"
+      provider = "consul"
+      tags = [
+        "workload-identity",
+        "nomad",
+        "catalog-only",
+        "identity:{{ workload_identity_service.identity_name }}",
+        "pool:{{ workload_identity_service.node_pool }}",
+      ]
+
+      identity {
+        aud = ["{{ nomad_consul_workload_audience }}"]
+        ttl = "1h"
+      }
+    }
+
+    task "{{ workload_identity_service.task_name }}" {
+      driver = "exec"
+
+      config {
+        command = "/bin/sh"
+        args    = ["-c", "while true; do sleep 300; done"]
+      }
+
+      identity {
+        name        = "{{ workload_identity_service.identity_name }}"
+        aud         = ["nomadproject.io"]
+        ttl         = "1h"
+        file        = true
+        filepath    = "{{ workload_identity_service.identity_filepath }}"
+        change_mode = "noop"
+      }
+
+      resources {
+        cpu    = 25
+        memory = 32
+      }
+    }
+  }
+}

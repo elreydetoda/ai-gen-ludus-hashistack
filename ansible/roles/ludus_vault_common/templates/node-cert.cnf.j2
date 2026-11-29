@@ -1,0 +1,21 @@
+[ req ]
+default_bits       = 4096
+prompt             = no
+default_md         = sha256
+distinguished_name = dn
+req_extensions     = v3_req
+
+[ dn ]
+CN = {{ inventory_hostname }}
+
+[ v3_req ]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
+subjectAltName = @alt_names
+
+[ alt_names ]
+DNS.1 = {{ inventory_hostname }}
+DNS.2 = localhost
+IP.1 = {{ ansible_host | default(ansible_default_ipv4.address) }}
+IP.2 = 127.0.0.1

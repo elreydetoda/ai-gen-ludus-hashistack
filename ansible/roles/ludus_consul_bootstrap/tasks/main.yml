@@ -1,0 +1,452 @@
+- name: Check for a persisted Consul bootstrap management token
+  ansible.builtin.stat:
+    path: "{{ consul_bootstrap_token_path }}"
+  register: consul_bootstrap_token_stat
+
+- name: Bootstrap the Consul ACL system
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - bootstrap
+      - -format=json
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+  register: consul_acl_bootstrap
+  retries: "{{ consul_bootstrap_wait_retries }}"
+  delay: "{{ consul_bootstrap_wait_delay }}"
+  until: consul_acl_bootstrap.rc == 0
+  changed_when: consul_acl_bootstrap.rc == 0
+  no_log: true
+  when: not (consul_bootstrap_token_stat.stat.exists | default(false))
+
+- name: Persist the Consul bootstrap management token
+  ansible.builtin.copy:
+    content: "{{ (consul_acl_bootstrap.stdout | from_json).SecretID }}\n"
+    dest: "{{ consul_bootstrap_token_path }}"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+  when: not (consul_bootstrap_token_stat.stat.exists | default(false)) and (consul_acl_bootstrap is defined) and consul_acl_bootstrap.rc == 0
+  no_log: true
+
+- name: Read the persisted Consul bootstrap management token
+  ansible.builtin.slurp:
+    src: "{{ consul_bootstrap_token_path }}"
+  register: consul_bootstrap_token_file
+  no_log: true
+
+- name: Publish the Consul bootstrap management token as a fact
+  ansible.builtin.set_fact:
+    consul_bootstrap_token: "{{ consul_bootstrap_token_file.content | b64decode | trim }}"
+  no_log: true
+
+- name: Publish the Consul bootstrap management token on the controller
+  ansible.builtin.set_fact:
+    consul_bootstrap_token: "{{ consul_bootstrap_token_file.content | b64decode | trim }}"
+  delegate_to: localhost
+  delegate_facts: true
+  no_log: true
+
+- name: Create bootstrap working directory
+  ansible.builtin.file:
+    path: "{{ consul_bootstrap_work_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Render observer policy rules
+  ansible.builtin.template:
+    src: observer-policy.hcl.j2
+    dest: "{{ consul_bootstrap_work_dir }}/observer-policy.hcl"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Render Nomad agent policy rules
+  ansible.builtin.template:
+    src: nomad-agent-policy.hcl.j2
+    dest: "{{ consul_bootstrap_work_dir }}/nomad-agent-policy.hcl"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Check whether the observer policy already exists
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - policy
+      - read
+      - -name
+      - "{{ consul_observer_policy_name }}"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  register: consul_observer_policy_read
+  changed_when: false
+  failed_when: false
+
+- name: Create the observer policy
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - policy
+      - create
+      - -name
+      - "{{ consul_observer_policy_name }}"
+      - -description
+      - Read-only observer access for the Ludus HashiStack lab
+      - -rules
+      - "@{{ consul_bootstrap_work_dir }}/observer-policy.hcl"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  when: consul_observer_policy_read.rc != 0
+
+- name: Check for a persisted observer token
+  ansible.builtin.stat:
+    path: "{{ consul_observer_token_path }}"
+  register: consul_observer_token_stat
+
+- name: Create the observer token
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - token
+      - create
+      - -format=json
+      - -description
+      - Observer token for the Ludus HashiStack lab
+      - -policy-name
+      - "{{ consul_observer_policy_name }}"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  register: consul_observer_token_create
+  no_log: true
+  when: not (consul_observer_token_stat.stat.exists | default(false))
+
+- name: Persist the observer token
+  ansible.builtin.copy:
+    content: "{{ (consul_observer_token_create.stdout | from_json).SecretID }}\n"
+    dest: "{{ consul_observer_token_path }}"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+  when: not (consul_observer_token_stat.stat.exists | default(false)) and (consul_observer_token_create is defined) and consul_observer_token_create.rc == 0
+  no_log: true
+
+- name: Check whether the consul group exists on all Consul nodes
+  ansible.builtin.command: getent group {{ consul_group }}
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  register: consul_group_presence
+  changed_when: false
+  failed_when: false
+
+- name: Ensure Consul config directory exists on all Consul nodes
+  ansible.builtin.file:
+    path: "{{ consul_config_dir }}"
+    state: directory
+    owner: root
+    group: "{{ consul_target_group }}"
+    mode: "0750"
+  vars:
+    consul_target_group: "{{ consul_group if ((consul_group_presence.results | selectattr('item', 'equalto', item) | map(attribute='rc') | first | default(1)) == 0) else 'root' }}"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Ensure Consul token directory exists on all Consul nodes
+  ansible.builtin.file:
+    path: "{{ consul_token_dir }}"
+    state: directory
+    owner: root
+    group: "{{ consul_target_group }}"
+    mode: "0750"
+  vars:
+    consul_target_group: "{{ consul_group if ((consul_group_presence.results | selectattr('item', 'equalto', item) | map(attribute='rc') | first | default(1)) == 0) else 'root' }}"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Check which Consul nodes are missing an agent token config
+  ansible.builtin.stat:
+    path: "{{ consul_agent_token_config_path }}"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  register: consul_agent_token_config_stats
+
+- name: Create agent tokens for nodes missing an ACL token config
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - token
+      - create
+      - -format=json
+      - -description
+      - "{{ item.item }} agent token"
+      - -node-identity
+      - "{{ item.item }}:{{ consul_datacenter }}"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  loop: "{{ consul_agent_token_config_stats.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not (item.stat.exists | default(false))
+  register: consul_agent_token_create_results
+  no_log: true
+
+- name: Build a map of newly-created agent tokens
+  ansible.builtin.set_fact:
+    consul_new_agent_tokens: "{{ consul_new_agent_tokens | default({}) | combine({item.item.item: (item.stdout | from_json).SecretID}) }}"
+  loop: "{{ consul_agent_token_create_results.results | selectattr('stdout', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+  no_log: true
+
+- name: Install ACL token config for nodes missing agent tokens
+  ansible.builtin.template:
+    src: acl-tokens.hcl.j2
+    dest: "{{ consul_agent_token_config_path }}"
+    owner: root
+    group: "{{ consul_target_group }}"
+    mode: "0640"
+  vars:
+    consul_agent_token_value: "{{ consul_new_agent_tokens[item.item] }}"
+    consul_target_group: "{{ consul_group if ((consul_group_presence.results | selectattr('item', 'equalto', item.item) | map(attribute='rc') | first | default(1)) == 0) else 'root' }}"
+  delegate_to: "{{ item.item }}"
+  loop: "{{ consul_agent_token_config_stats.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not (item.stat.exists | default(false))
+  register: consul_agent_token_config_results
+  no_log: true
+
+- name: Persist agent tokens on nodes for operator reference
+  ansible.builtin.copy:
+    content: "{{ consul_new_agent_tokens[item.item] }}\n"
+    dest: "{{ consul_agent_token_reference_path }}"
+    owner: root
+    group: "{{ consul_target_group }}"
+    mode: "0640"
+  vars:
+    consul_target_group: "{{ consul_group if ((consul_group_presence.results | selectattr('item', 'equalto', item.item) | map(attribute='rc') | first | default(1)) == 0) else 'root' }}"
+  delegate_to: "{{ item.item }}"
+  loop: "{{ consul_agent_token_config_stats.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not (item.stat.exists | default(false))
+  no_log: true
+
+- name: Check which Consul nodes already have a rendered config
+  ansible.builtin.stat:
+    path: "{{ consul_config_dir }}/consul.hcl"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['consul_cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  register: consul_config_render_stats
+
+- name: Restart Consul agents after installing agent tokens
+  ansible.builtin.include_tasks: restart_consul_after_agent_token.yml
+  loop: "{{ consul_agent_token_config_results.results | selectattr('changed', 'equalto', true) | list }}"
+  loop_control:
+    loop_var: consul_agent_token_config_result
+    label: "{{ consul_agent_token_config_result.item.item }}"
+  when:
+    - >-
+      (consul_config_render_stats.results |
+      selectattr('item', 'equalto', consul_agent_token_config_result.item.item) |
+      map(attribute='stat.exists') | first | default(false))
+
+- name: Wait for all Consul servers to appear in the Raft peer list
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl --silent --show-error \
+      --cacert "{{ consul_tls_dir }}/consul-ca.pem" \
+      --cert "{{ consul_tls_dir }}/consul-cli.pem" \
+      --key "{{ consul_tls_dir }}/consul-cli-key.pem" \
+      --resolve "{{ consul_tls_server_name }}:8501:127.0.0.1" \
+      -H "X-Consul-Token: $CONSUL_HTTP_TOKEN" \
+      "https://{{ consul_tls_server_name }}:8501/v1/operator/raft/configuration" \
+      | jq -c '.Servers'
+  args:
+    executable: /bin/bash
+  environment:
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  register: consul_raft_peers
+  retries: 20
+  delay: 10
+  until:
+    - consul_raft_peers.rc == 0
+    - (consul_raft_peers.stdout | from_json | length) == (groups["consul_servers"] | length)
+  changed_when: false
+
+- name: Check whether the Nomad agent policy already exists
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - policy
+      - read
+      - -name
+      - "{{ consul_nomad_agent_policy_name }}"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  register: consul_nomad_policy_read
+  changed_when: false
+  failed_when: false
+
+- name: Create the Nomad agent policy
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - policy
+      - create
+      - -name
+      - "{{ consul_nomad_agent_policy_name }}"
+      - -description
+      - ACL policy for the Nomad server-client nodes in the Ludus HashiStack lab
+      - -rules
+      - "@{{ consul_bootstrap_work_dir }}/nomad-agent-policy.hcl"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  when: consul_nomad_policy_read.rc != 0
+
+- name: Check for a persisted Nomad agent token
+  ansible.builtin.stat:
+    path: "{{ consul_nomad_agent_token_reference_path }}"
+  register: consul_nomad_agent_token_stat
+
+- name: Create the Nomad agent token
+  ansible.builtin.command:
+    argv:
+      - consul
+      - acl
+      - token
+      - create
+      - -format=json
+      - -description
+      - Nomad server-client token for the Ludus HashiStack lab
+      - -policy-name
+      - "{{ consul_nomad_agent_policy_name }}"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  register: consul_nomad_agent_token_create
+  no_log: true
+  when: not (consul_nomad_agent_token_stat.stat.exists | default(false))
+
+- name: Persist the Nomad agent token
+  ansible.builtin.copy:
+    content: "{{ (consul_nomad_agent_token_create.stdout | from_json).SecretID }}\n"
+    dest: "{{ consul_nomad_agent_token_reference_path }}"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+  when: not (consul_nomad_agent_token_stat.stat.exists | default(false)) and (consul_nomad_agent_token_create is defined) and consul_nomad_agent_token_create.rc == 0
+  no_log: true
+
+- name: Read the persisted Nomad agent token
+  ansible.builtin.slurp:
+    src: "{{ consul_nomad_agent_token_reference_path }}"
+  register: consul_nomad_agent_token_file
+  no_log: true
+
+- name: Publish the Nomad agent token as a fact
+  ansible.builtin.set_fact:
+    consul_nomad_agent_token: "{{ consul_nomad_agent_token_file.content | b64decode | trim }}"
+  no_log: true
+
+- name: Publish the Nomad agent token on the controller
+  ansible.builtin.set_fact:
+    consul_nomad_agent_token: "{{ consul_nomad_agent_token_file.content | b64decode | trim }}"
+  delegate_to: localhost
+  delegate_facts: true
+  no_log: true
+
+- name: Seed lab KV data
+  ansible.builtin.command:
+    argv:
+      - consul
+      - kv
+      - put
+      - "{{ item.key }}"
+      - "{{ item.value }}"
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  loop: "{{ consul_sample_kv_entries }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: consul_enable_sample_data | bool
+
+- name: Verify seeded cluster name KV entry
+  ansible.builtin.command:
+    argv:
+      - consul
+      - kv
+      - get
+      - lab/cluster/name
+  environment:
+    CONSUL_HTTP_ADDR: https://127.0.0.1:8501
+    CONSUL_CACERT: "{{ consul_tls_dir }}/consul-ca.pem"
+    CONSUL_CLIENT_CERT: "{{ consul_tls_dir }}/consul-cli.pem"
+    CONSUL_CLIENT_KEY: "{{ consul_tls_dir }}/consul-cli-key.pem"
+    CONSUL_TLS_SERVER_NAME: "{{ consul_tls_server_name }}"
+    CONSUL_HTTP_TOKEN: "{{ consul_bootstrap_token }}"
+  register: consul_cluster_name_kv
+  changed_when: false
+  when: consul_enable_sample_data | bool

@@ -1,0 +1,18 @@
+path "{{ vault_sample_mount_path }}/data/{{ hashistack_shared_secret_path }}" {
+  capabilities = ["read"]
+}
+
+path "{{ vault_sample_mount_path }}/data/{{ workload.job_secret_path }}" {
+  capabilities = ["read"]
+}
+
+path "{{ vault_sample_mount_path }}/data/{{ workload.task_secret_path }}" {
+  capabilities = ["read"]
+}
+
+# KV v2 performs directory enumeration through the metadata endpoint. Permit
+# every HashiStack workload to discover key names throughout the sample mount;
+# value access remains limited to the exact data paths above.
+path "{{ vault_sample_mount_path }}/metadata/*" {
+  capabilities = ["list"]
+}

@@ -1,0 +1,100 @@
+- name: Render Consul client configuration
+  ansible.builtin.template:
+    src: client.hcl.j2
+    dest: "{{ consul_config_dir }}/consul.hcl"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+
+- name: Check which bootstrap-created Consul token files already exist
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ consul_agent_token_config_path }}"
+    - "{{ consul_agent_token_reference_path }}"
+  register: consul_bootstrap_token_files
+
+- name: Fix ownership on bootstrap-created Consul token files
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    owner: root
+    group: "{{ consul_group }}"
+    mode: "0640"
+  loop: "{{ consul_bootstrap_token_files.results }}"
+  when: item.stat.exists | default(false)
+
+- name: Validate the rendered Consul client configuration
+  ansible.builtin.command:
+    cmd: consul validate {{ consul_config_dir }}
+  changed_when: false
+
+- name: Restart Consul client with the rendered configuration
+  block:
+    - name: Restart and enable the Consul client service
+      ansible.builtin.systemd_service:
+        name: consul
+        enabled: true
+        state: restarted
+  rescue:
+    - name: Capture Consul service status after failed restart
+      ansible.builtin.command: systemctl status consul --no-pager --full
+      register: consul_restart_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Consul journal entries after failed restart
+      ansible.builtin.command: journalctl -u consul --no-pager -n 200
+      register: consul_restart_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Consul restart diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Consul service failed to restart after rendering the client configuration.
+
+          systemctl status consul --no-pager --full
+          {{ consul_restart_systemctl_status.stdout | default('') }}
+          {{ consul_restart_systemctl_status.stderr | default('') }}
+
+          journalctl -u consul --no-pager -n 200
+          {{ consul_restart_journalctl_status.stdout | default('') }}
+          {{ consul_restart_journalctl_status.stderr | default('') }}
+
+- name: Wait for the Consul client HTTPS API listener to bind locally
+  block:
+    - name: Wait for the Consul client HTTPS listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8501
+        delay: 1
+        timeout: 10
+      register: consul_https_status
+      retries: 20
+      delay: 10
+      until: consul_https_status is succeeded
+  rescue:
+    - name: Capture Consul service status after failed listener check
+      ansible.builtin.command: systemctl status consul --no-pager --full
+      register: consul_systemctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Capture recent Consul journal entries after failed listener check
+      ansible.builtin.command: journalctl -u consul --no-pager -n 200
+      register: consul_journalctl_status
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Consul startup diagnostics
+      ansible.builtin.fail:
+        msg: |
+          Consul client listener did not bind on 127.0.0.1:8501.
+
+          systemctl status consul --no-pager --full
+          {{ consul_systemctl_status.stdout | default('') }}
+          {{ consul_systemctl_status.stderr | default('') }}
+
+          journalctl -u consul --no-pager -n 200
+          {{ consul_journalctl_status.stdout | default('') }}
+          {{ consul_journalctl_status.stderr | default('') }}
